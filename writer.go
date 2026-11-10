@@ -25,6 +25,7 @@ type DB struct {
 	waiting []request
 	cards   map[string]card // recently used, by card path
 	cached  int             // bytes in cards
+	lives   map[string]map[span]*live
 }
 
 type change struct {
@@ -61,6 +62,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 		batch:    p.NewBatch(),
 		changes:  map[string]*change{},
 		cards:    map[string]card{},
+		lives:    map[string]map[span]*live{},
 	}
 	if db.rev, err = revision(p); err != nil {
 		return nil, err
@@ -110,7 +112,7 @@ func (db *DB) start(r request) {
 	}
 }
 
-// flush commits the batch and then answers the requests.
+// flush commits the batch, tells the live queries and then answers the requests.
 func (db *DB) flush() {
 	for path, ch := range db.changes {
 		if maps.Equal(ch.old, ch.new) {
@@ -127,6 +129,7 @@ func (db *DB) flush() {
 		}
 		db.batch = db.pebble.NewBatch()
 		db.remember()
+		db.notify()
 	}
 	clear(db.changes)
 	if db.cached > maxCached {
@@ -218,6 +221,7 @@ func (db *DB) deleteFolder(p place) {
 	}
 	clear(db.cards)
 	db.cached = 0
+	db.endWatches(p.dir)
 }
 
 func (db *DB) deletePrefix(prefix string) {
