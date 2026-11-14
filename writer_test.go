@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -67,6 +68,7 @@ func (db *DB) onWriter(f func()) {
 
 func (db *DB) sync() { db.onWriter(func() {}) }
 
+// do sends one request the way a client does.
 func (db *DB) do(do, path string, v any, done func(uint64, error)) error {
 	text, err := json.Marshal(v)
 	if err != nil {
@@ -76,25 +78,20 @@ func (db *DB) do(do, path string, v any, done func(uint64, error)) error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(text, &v); err != nil {
+	c := &conn{server: &server{db: db}, out: newOutbox()}
+	if err := c.save(ask{Do: do, Path: path, Value: text}, p); err != nil {
 		return err
 	}
-	e := edit{p.field: ""}
-	if do != "delete" {
-		if e, err = p.edit(v); err != nil {
-			return err
-		}
-		if _, ok := e[p.field]; !ok && do == "set" {
-			e[p.field] = ""
-		}
+	if done != nil {
+		// Runs right after the save's own reply, in the same order as the saves.
+		db.requests <- request{done: func(rev uint64, _ error) {
+			all, _ := c.out.take()
+			if all[0].Error != "" {
+				err = errors.New(all[0].Error)
+			}
+			done(rev, err)
+		}}
 	}
-	db.requests <- request{alone: p.card == "", done: done, do: func() error {
-		if p.card == "" {
-			db.deleteFolder(p)
-			return nil
-		}
-		return db.save(p, e)
-	}}
 	return nil
 }
 

@@ -2,7 +2,10 @@ module github.com/jolovicdev/tinrat
 
 go 1.27.5
 
-require github.com/cockroachdb/pebble/v2 v2.1.7
+require (
+	github.com/cockroachdb/pebble/v2 v2.1.7
+	github.com/coder/websocket v1.8.17
+)
 
 require (
 	github.com/DataDog/zstd v1.5.7 // indirect
