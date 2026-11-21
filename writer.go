@@ -19,13 +19,15 @@ type DB struct {
 	reading  chan struct{} // limits how many queries run at once
 
 	// Everything below belongs to the writer.
-	rev     uint64
-	batch   *pebble.Batch
-	changes map[string]*change // by card path
-	waiting []request
-	cards   map[string]card // recently used, by card path
-	cached  int             // bytes in cards
-	lives   map[string]map[span]*live
+	rev      uint64
+	batch    *pebble.Batch
+	changes  map[string]*change // by card path
+	waiting  []request
+	cards    map[string]card // recently used, by card path
+	cached   int             // bytes in cards
+	lives    map[string]map[span]*live
+	sessions map[string]*session
+	owners   map[string]map[string]map[string]bool // sessions that own a field, by card path and field
 }
 
 type change struct {
@@ -38,6 +40,7 @@ type request struct {
 	do    func() error
 	done  func(rev uint64, err error) // runs once the change is on disk
 	alone bool                        // gets its own batch
+	from  *link                       // nil if the client has no session
 	err   error
 }
 
@@ -63,11 +66,16 @@ func Open(dir string, schema Schema) (*DB, error) {
 		changes:  map[string]*change{},
 		cards:    map[string]card{},
 		lives:    map[string]map[span]*live{},
+		sessions: map[string]*session{},
+		owners:   map[string]map[string]map[string]bool{},
 	}
 	if db.rev, err = revision(p); err != nil {
 		return nil, err
 	}
 	if err := db.numberIndexes(); err != nil {
+		return nil, err
+	}
+	if err := db.dropSessions(); err != nil {
 		return nil, err
 	}
 	db.flush()
@@ -103,7 +111,9 @@ func (db *DB) start(r request) {
 	if r.alone {
 		db.flush()
 	}
-	if r.do != nil {
+	if r.from != nil && r.from.cut {
+		r.err = errCut
+	} else if r.do != nil {
 		r.err = r.do()
 	}
 	db.waiting = append(db.waiting, r)
@@ -201,11 +211,36 @@ func (db *DB) remember() {
 	}
 }
 
-// save applies an edit to one card.
-func (db *DB) save(p place, e edit) error {
+// save applies edits to one card.
+func (db *DB) save(p place, edits ...edit) error {
 	ch := db.load(p)
 	next := maps.Clone(ch.new)
-	next.apply(e)
+	for _, e := range edits {
+		next.apply(e)
+	}
+	if next.size() > maxCard {
+		return errCardSize
+	}
+	ch.new = next
+	return nil
+}
+
+// replace swaps the whole card, except for fields that a session owns.
+func (db *DB) replace(p place, e edit) error {
+	ch := db.load(p)
+	next := card{}
+	for field, v := range e {
+		if v != "" && !db.owned(p, field, "") {
+			next[field] = v
+		}
+	}
+	owned := edit{}
+	for field, v := range ch.new {
+		if db.owned(p, field, "") {
+			owned[field] = v
+		}
+	}
+	next.apply(owned)
 	if next.size() > maxCard {
 		return errCardSize
 	}

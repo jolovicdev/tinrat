@@ -18,7 +18,7 @@ import (
 
 const testSecret = "test secret"
 
-func init() { pingEvery = 3 * time.Second }
+func init() { pingEvery, grace = 3*time.Second, 100*time.Millisecond }
 
 func signed(t Token) string {
 	text, _ := json.Marshal(t)
@@ -117,7 +117,11 @@ func TestProtocol(t *testing.T) {
 		Write:   []string{"/users/leo", "/messages/r1"},
 		Expires: time.Now().Add(time.Hour),
 	})
-	c.send(`{"id":5,"do":"hello","token":"` + token + `"}`)
+	c.send(`{"id":4,"do":"hello","token":"` + token + `","session":"a/b"}`)
+	c.want(`{"id":4,"error":"bad name \"a/b\""}`)
+	c.send(`{"id":4,"do":"hello","token":"` + token + `","session":"` + strings.Repeat("s", maxSession+1) + `"}`)
+	c.want(`{"id":4,"error":"session is over 128 bytes"}`)
+	c.send(`{"id":5,"do":"hello","token":"` + token + `","session":"s42"}`)
 	c.want(`{"id":5,"ok":true,"rev":2}`)
 
 	bob := signed(Token{User: "bob", Expires: time.Now().Add(time.Hour)})
@@ -127,11 +131,13 @@ func TestProtocol(t *testing.T) {
 	c.send(`{"id":6,"do":"watch","path":"/users","where":[["city","==","Paris"],["online","==",true]]}`)
 	c.want(`{"id":6,"rev":2,"result":{}}`)
 	c.send(`{"id":7,"do":"set","path":"/users/leo","value":{"city":"Paris","age":25}}`)
-	c.want(`{"id":7,"ok":true,"rev":3}`)
+	c.want(`{"id":7,"ok":true,"rev":3,"card":true}`)
 	c.send(`{"id":8,"do":"get","path":"/users/leo/age"}`)
 	c.want(`{"id":8,"rev":3,"value":25}`)
 	c.send(`{"id":6,"do":"unwatch"}`)
 	c.want(`{"id":6,"ok":true}`)
+	c.send(`{"id":9,"do":"set","path":"/users/leo/online","value":true,"whileConnected":true}`)
+	c.want(`{"id":9,"ok":true,"rev":4}`)
 
 	for _, tt := range [][2]string{
 		{`"do":"get","path":"/messages/r10"`, "not allowed to read /messages/r10"},
@@ -143,6 +149,7 @@ func TestProtocol(t *testing.T) {
 		{`"do":"set","path":"/users/leo","value":5`, "a card must be an object"},
 		{`"do":"set","path":"/users/leo","value":{"a/b":5}`, `bad name \"a/b\"`},
 		{`"do":"set","path":"/messages/r1","value":{}`, "/messages/r1 is a folder, not a card"},
+		{`"do":"update","path":"/users/leo","value":{},"whileConnected":true`, "whileConnected only works when setting a field"},
 		{`"do":"get","path":"/users","limit":"x"`, "bad message"},
 		{`"do":"dance","path":"/users"`, "unknown request dance"},
 	} {
@@ -150,14 +157,14 @@ func TestProtocol(t *testing.T) {
 		c.want(`{"id":10,"error":"` + tt[1] + `"}`)
 	}
 	c.send(`{"id":11,"do":"delete","path":"/messages/r1"}`)
-	c.want(`{"id":11,"ok":true,"rev":4}`)
+	c.want(`{"id":11,"ok":true,"rev":5}`)
 }
 
 func TestTokenExpires(t *testing.T) {
 	db := openTest(t, t.TempDir(), testSchema)
 	c := dial(t, db)
 	hello := func(id string, d time.Duration, read ...string) {
-		c.send(`{"id":` + id + `,"do":"hello","token":"` + signed(Token{User: "leo", Read: read, Expires: time.Now().Add(d)}) + `"}`)
+		c.send(`{"id":` + id + `,"do":"hello","session":"s","token":"` + signed(Token{User: "leo", Read: read, Expires: time.Now().Add(d)}) + `"}`)
 		c.want(`{"id":` + id + `,"ok":true,"rev":2}`)
 	}
 	hello("1", 300*time.Millisecond, "/")
@@ -281,6 +288,25 @@ func TestSlowLine(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// TestSessionAfterSaves says hello again, now with a session, while earlier saves are still in line.
+func TestSessionAfterSaves(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	c := dial(t, db)
+	hello := `{"id":1,"do":"hello","token":"` + signed(Token{User: "leo", Write: []string{"/"}, Expires: time.Now().Add(time.Hour)}) + `"`
+	c.send(hello + "}")
+	c.want(`{"id":1,"ok":true,"rev":2}`)
+	busy := make(chan struct{})
+	db.requests <- request{do: func() error { <-busy; return nil }}
+	c.send(`{"id":2,"do":"delete","path":"/users/leo"}`)
+	c.send(`{"id":3,"do":"set","path":"/users/leo/city","value":"Rome"}`)
+	c.send(hello + `,"session":"s"}`)
+	time.Sleep(100 * time.Millisecond)
+	close(busy)
+	c.want(`{"id":2,"ok":true,"rev":3}`)
+	c.want(`{"id":3,"ok":true,"rev":3}`)
+	c.want(`{"id":1,"ok":true,"rev":3}`)
 }
 
 func TestTooManyWatches(t *testing.T) {

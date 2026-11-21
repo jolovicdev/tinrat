@@ -15,6 +15,8 @@ import (
 const (
 	helloTime   = 10 * time.Second
 	timePerByte = 20 * time.Microsecond // 50 KB a second, the slowest line that works
+	maxSession  = 128
+	maxHolds    = 1000 // for one session
 )
 
 var pingEvery = 20 * time.Second
@@ -22,11 +24,13 @@ var pingEvery = 20 * time.Second
 var errExpired = errors.New("token expired")
 
 type ask struct {
-	ID    int64
-	Do    string
-	Token string
-	Path  string
-	Value json.RawMessage
+	ID             int64
+	Do             string
+	Token, Session string
+	Path           string
+	Value          json.RawMessage
+	WhileConnected bool
+	Restore        bool // set only what the session lost
 	Filter
 }
 
@@ -42,6 +46,8 @@ type conn struct {
 	token   Token
 	expiry  *time.Timer
 	joined  time.Time
+	session string
+	link    *link // nil without a session
 	watches map[int64]*watch
 
 	// patience is when a client on a slow line can be expected to have what was sent, in Unix nanoseconds.
@@ -85,6 +91,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.out.close()
 	for id := range c.watches {
 		c.unwatch(id)
+	}
+	if c.link != nil {
+		c.db.requests <- request{from: c.link, do: func() error { c.db.disconnect(c.link); return nil }}
 	}
 }
 
@@ -226,17 +235,19 @@ func (c *conn) answer(a ask) error {
 }
 
 func (c *conn) save(a ask, p place) error {
-	r := request{done: func(rev uint64, err error) {
+	link := c.link // the writer runs this later, when a hello may have set another one
+	r := request{from: link, done: func(rev uint64, err error) {
 		c.out.countSave(-1, -len(a.Value))
 		if err != nil {
 			c.out.reply(message{ID: a.ID, Error: err.Error()})
 			return
 		}
-		c.out.reply(message{ID: a.ID, OK: true, Rev: rev})
+		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, Card: a.Do == "set" && p.field == ""})
 	}}
 	if a.Do == "delete" {
 		r.alone = p.card == ""
 		r.do = func() error {
+			c.db.disown(link, p)
 			if p.card == "" {
 				c.db.deleteFolder(p)
 				return nil
@@ -264,7 +275,34 @@ func (c *conn) save(a ask, p place) error {
 	if _, ok := e[p.field]; !ok && a.Do == "set" {
 		e[p.field] = "" // clears what the new value doesn't cover
 	}
-	r.do = func() error { return c.db.save(p, e) }
+	if a.WhileConnected {
+		if a.Do != "set" || p.field == "" {
+			return errors.New("whileConnected only works when setting a field")
+		}
+		if link == nil {
+			return errors.New("whileConnected needs a session")
+		}
+	}
+	r.do = func() error {
+		if a.Do == "set" && p.field == "" {
+			return c.db.replace(p, e)
+		}
+		if a.WhileConnected && !c.db.canHold(link, p) {
+			return fmt.Errorf("a session can't hold more than %d fields", maxHolds)
+		}
+		if a.Restore && a.WhileConnected {
+			return c.db.restore(link, p, e)
+		}
+		if err := c.db.save(p, e); err != nil {
+			return err
+		}
+		if a.WhileConnected {
+			c.db.own(link, p)
+		} else if a.Do == "set" {
+			c.db.disown(link, p)
+		}
+		return nil
+	}
 	c.out.countSave(1, len(a.Value))
 	c.db.requests <- r
 	return nil
@@ -284,6 +322,18 @@ func (c *conn) hello(a ask) error {
 	r := request{done: func(rev uint64, _ error) {
 		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, ExpiresIn: max(1, time.Until(t.Expires).Milliseconds())})
 	}}
+	if a.Session != "" && c.link == nil {
+		if len(a.Session) > maxSession {
+			return fmt.Errorf("session is over %d bytes", maxSession)
+		}
+		if err := checkName(a.Session); err != nil {
+			return err
+		}
+		c.link, c.session = newLink(t.User, a.Session), a.Session
+		r.do = func() error { c.db.connect(c.link); return nil }
+	} else if a.Session != "" && a.Session != c.session {
+		return errors.New("this connection already has a session")
+	}
 	c.token = t
 	if c.joined.IsZero() {
 		c.joined = time.Now()
