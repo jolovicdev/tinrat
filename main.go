@@ -13,6 +13,7 @@ func main() {
 	addr := flag.String("addr", ":7070", "address to listen on")
 	dir := flag.String("dir", "data", "where the data lives")
 	schemaFile := flag.String("schema", "schema.json", "folders and their indexes")
+	admin := flag.String("admin", "", "address for /health and /metrics, for example localhost:7071")
 	flag.BoolVar(&verbose, "v", false, "log every request")
 	flag.Parse()
 
@@ -31,6 +32,12 @@ func main() {
 	db, err := Open(*dir, schema)
 	if err != nil {
 		die(err)
+	}
+	if *admin != "" {
+		go func() {
+			s := &http.Server{Addr: *admin, Handler: http.HandlerFunc(db.admin), ReadTimeout: helloTime}
+			die(s.ListenAndServe())
+		}()
 	}
 	say("tinrat", "listen", *addr)
 	s := &http.Server{Addr: *addr, Handler: &server{db, []byte(secret)}, ReadTimeout: helloTime}
