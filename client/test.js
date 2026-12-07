@@ -1,0 +1,195 @@
+// Saves, watches and stays online over a connection that keeps dropping. client_test.go runs it.
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { Tinrat } from './tinrat.js'
+
+const [url, secret] = process.argv.slice(2)
+let tokenLife = 2000
+
+// The client waits up to 30 seconds before it tries again. That is too long here.
+const wait = globalThis.setTimeout
+globalThis.setTimeout = (f, ms) => wait(f, ms > 2000 ? 500 : ms)
+
+function token(read = ['/'], write = ['/'], life = tokenLife, user = 'test') {
+  const body = Buffer.from(JSON.stringify({ user, read, write, expires: new Date(Date.now() + life) })).toString('base64url')
+  return body + '.' + createHmac('sha256', secret).update(body).digest('base64url')
+}
+
+const pick = list => list[Math.floor(Math.random() * list.length)]
+const names = ['a', 'a-b', 'a b', 'ab', '10', '9', '__proto__', '\uffee', '😀', 'x', 'y', 'z']
+const queries = [
+  ['/users'],
+  ['/users', { limit: 3 }],
+  ['/users', { limit: 1, desc: true }],
+  ['/users', { where: [['city', '==', 'Paris']] }],
+  ['/users', { where: [['city', '==', 'Paris']], sort: 'age', limit: 2 }],
+  ['/users', { where: [['city', '==', 'Paris']], sort: 'age', desc: true, limit: 4 }],
+  ['/users', { where: [['age', '>', 20]], limit: 5 }],
+  ['/users/a'],
+  ['/users/a/address/zip'],
+]
+
+const saver = new Tinrat(url, async () => token())
+const other = new Tinrat(url, () => token())
+const online = new Tinrat(url, () => token())
+await online.set('/private/leo/online', true, { whileConnected: true })
+
+const seen = queries.map(([path, query], i) => {
+  const watch = { path, query }
+  watch.stop = (i % 2 ? saver : other).watch(path, query, (result, error) => Object.assign(watch, { result, error }))
+  return watch
+})
+
+const model = new Map()
+function save(count) {
+  return Promise.all(Array.from({ length: count }, () => {
+    const name = pick(names)
+    const path = '/users/' + name
+    if (Math.random() < 0.2) {
+      model.delete(name)
+      return saver.delete(path)
+    }
+    if (Math.random() < 0.4 && model.has(name)) {
+      const age = pick([1, 20, 30, 'old', '\uffee', '😀', false])
+      model.set(name, { ...model.get(name), age })
+      return saver.update(path, { age })
+    }
+    const card = { city: pick(['Paris', 'Rome']), age: Math.floor(Math.random() * 40), address: { zip: pick([1, 2]) } }
+    model.set(name, card)
+    return saver.set(path, card)
+  }))
+}
+
+for (let i = 0; i < 60; i++) {
+  await save(20)
+  await sleep(50)
+}
+console.log('settling')
+tokenLife = 1e6
+
+async function until(check) {
+  for (let i = 0; ; i++) {
+    try {
+      return await check()
+    } catch (error) {
+      if (i === 200) throw error
+      await sleep(50)
+    }
+  }
+}
+
+const asObject = cards => Object.fromEntries([...cards].sort())
+// Reconnecting restarts every watch, which hides mistakes in the updates. Go on without it for a while.
+for (let i = 0; i < 200; i++) {
+  await save(1)
+  assert.deepEqual(asObject(await saver.get('/users')), asObject(model))
+  for (const watch of seen) {
+    const want = await saver.get(watch.path, watch.query)
+    await until(() => {
+      assert.ifError(watch.error)
+      assert.deepEqual(watch.result, want)
+      if (want instanceof Map) assert.deepEqual([...watch.result.keys()], [...want.keys()])
+    })
+  }
+}
+for (const watch of seen) watch.stop()
+
+let calls = 0
+const steady = new Tinrat(url, () => token(['/'], ['/'], 1500))
+steady.watch('/private/steady', {}, () => calls++)
+
+await until(async () => assert.equal(await other.get('/private/leo/online'), true))
+online.close()
+await until(async () => assert.equal(await other.get('/private/leo'), null))
+
+// The token runs out before the last delete, so the client reconnects, well before its session ends.
+tokenLife = 500
+let tokenTime = 0
+const brief = new Tinrat(url, () => sleep(tokenTime).then(() => token()))
+await brief.set('/private/a/online', true, { whileConnected: true })
+await brief.update('/private/a', { online: 'away' })
+await brief.set('/private/b/online', true, { whileConnected: true })
+await brief.delete('/private/b')
+await assert.rejects(brief.set('/private/a/online', 1n), TypeError)
+await assert.rejects(brief.set('/private/a/online', 'x'.repeat(3e6)), /over 2 MB/)
+await sleep(600)
+await brief.delete('/private/b')
+assert.deepEqual(asObject(await brief.get('/private')), { a: { online: 'away' } })
+
+// Now the token takes so long that the session ends. What it still holds has to come back, and nothing else.
+await brief.set('/private/d/cursor/x', 1, { whileConnected: true })
+await brief.set('/private/d/cursor', { x: 2 }, { whileConnected: false })
+await other.delete('/private/d')
+await brief.set('/private/a', { city: 'Rome' }) // keeps the held field
+const big = 'x'.repeat(1.5e6)
+await brief.set('/private/e/online', true, { whileConnected: true })
+await assert.rejects(brief.set('/private/e/online', big, { whileConnected: true }), /card is over/)
+await brief.set('/private/f/online', true, { whileConnected: true })
+const [tooBig, deleted] = await Promise.allSettled([
+  brief.set('/private/f/online', big, { whileConnected: true }),
+  brief.delete('/private/f/online'),
+])
+assert.deepEqual([tooBig.status, deleted.status], ['rejected', 'fulfilled'])
+tokenTime = 1500
+await sleep(600)
+await brief.delete('/private/b')
+assert.deepEqual(asObject(await brief.get('/private')), { a: { city: 'Rome', online: true }, e: { online: true } })
+brief.close()
+tokenLife = 1e6
+
+const eager = new Tinrat(url, () => token())
+const card = { n: 1 }
+const saved = eager.set('/private/c', card)
+card.n = 2
+await saved
+assert.deepEqual(await eager.get('/private/c'), { n: 1 })
+eager.close()
+
+// The token was renewed a few times by now, and the watch never had to start again.
+assert.equal(calls, 1)
+steady.close()
+
+// What the app does with its cards or its query is no business of the client.
+const query = { where: [['age', '<', 0]], limit: 2 }
+let newest
+const messy = other.watch('/users', query, cards => {
+  newest = [...cards.keys()]
+  for (const card of cards.values()) card.age = new Date()
+})
+query.limit = 9
+for (const [name, age] of [['m1', -5], ['m2', -4], ['m3', -3], ['m0', -6]]) await saver.set('/users/' + name, { age })
+await until(() => assert.deepEqual(newest, ['m0', 'm1']))
+await saver.delete('/users/m0')
+await saver.delete('/users/m1')
+await until(() => assert.deepEqual(newest, ['m2', 'm3']))
+messy()
+assert.equal((await other.get('/users', { where: null, sort: 'age', limit: 1 })).size, 1)
+
+const reused = { where: [['age', '<', 0]], desc: true }
+const answer = other.get('/users', reused)
+reused.desc = false
+assert.deepEqual([...(await answer).keys()], ['m3', 'm2'])
+
+let user = 'one'
+const changing = new Tinrat(url, () => token(['/'], ['/'], 1500, user))
+await changing.get('/users/a')
+user = 'two'
+await sleep(1800)
+await changing.get('/users/a')
+changing.close()
+
+const guest = new Tinrat(url, () => token(['/users/a'], []))
+await guest.get('/users/a')
+await assert.rejects(guest.get('/users/ab'), /not allowed/)
+await assert.rejects(guest.set('/users/a', {}), /not allowed/)
+const refused = await new Promise(resolve => guest.watch('/users', {}, (_, error) => resolve(error)))
+assert.match(refused.message, /not allowed/)
+
+const stranger = new Tinrat(url, () => 'nonsense')
+const unknown = new Promise(resolve => stranger.watch('/users', {}, (_, error) => resolve(error)))
+await assert.rejects(stranger.get('/users/a'), /bad token/)
+assert.match((await unknown).message, /bad token/)
+
+for (const db of [saver, other, guest]) db.close()
+await assert.rejects(saver.get('/users'), /closed/)

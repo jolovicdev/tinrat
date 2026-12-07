@@ -1,0 +1,279 @@
+export class Tinrat {
+  #url
+  #token
+  #session = [...crypto.getRandomValues(new Uint32Array(4))].map(n => n.toString(36)).join('')
+  #socket
+  #ready = false
+  #alive = false // whether anything came in since the last #expect
+  #closed // the reason, once there is one
+  #timer // for the next try, or to check that the connection is alive
+  #renewal
+  #tries = 0
+  #lastID = 0
+  #asked = new Map() // id => request without a reply, oldest first
+  #watches = new Map() // id => watch
+  #owned = new Map() // path => text that sets the field again if the server lost it
+
+  // token is a function that returns a fresh token, or a promise of one.
+  constructor(url, token) {
+    this.#url = url
+    this.#token = token
+    this.#connect()
+  }
+
+  async get(path, query) {
+    query = JSON.parse(JSON.stringify(query ?? {})) // the caller may change theirs before the reply is in
+    const reply = await this.#ask({ do: 'get', path, ...query })
+    return 'value' in reply ? reply.value : new Map(sorted(Object.entries(reply.result), query))
+  }
+
+  // Saves resolve to the revision they are in.
+  async set(path, value, { whileConnected = false } = {}) {
+    const message = { do: 'set', path, value, whileConnected }
+    const restore = whileConnected && encode({ id: ++this.#lastID, ...message, restore: true })
+    return (await this.#ask(message, restore)).rev
+  }
+
+  async update(path, value) {
+    return (await this.#ask({ do: 'update', path, value })).rev
+  }
+
+  async delete(path) {
+    return (await this.#ask({ do: 'delete', path })).rev
+  }
+
+  // Calls back with the full result now and after every change: a Map of cards for a folder,
+  // the value itself for a card or field. If the watch fails, it calls back with (undefined, error).
+  watch(path, query, callback) {
+    if (this.#closed) throw this.#closed
+    const id = ++this.#lastID
+    const text = encode({ id, do: 'watch', path, ...query })
+    this.#expect()
+    this.#watches.set(id, { text, query: JSON.parse(text), callback, cards: [], waiting: true })
+    this.#send(text)
+    return () => {
+      if (this.#watches.delete(id)) this.#send(encode({ id, do: 'unwatch' }))
+    }
+  }
+
+  close() {
+    this.#end(new Error('closed'))
+  }
+
+  #end(reason) {
+    if (this.#closed) return
+    this.#closed = reason
+    clearTimeout(this.#timer)
+    clearTimeout(this.#renewal)
+    this.#socket?.close()
+    for (const { reject } of this.#asked.values()) reject(reason)
+    this.#asked.clear()
+    this.#watches.clear()
+  }
+
+  async #ask(message, restore) {
+    if (this.#closed) throw this.#closed
+    const id = ++this.#lastID
+    const text = encode({ id, ...message })
+    if (message.do === 'get') this.#expect()
+    return new Promise((resolve, reject) => {
+      this.#asked.set(id, { ...message, text, restore, resolve, reject })
+      this.#send(text)
+    })
+  }
+
+  // #saved keeps #owned the same as what the server holds for this session.
+  #saved({ do: what, path, restore }, reply) {
+    if (what !== 'delete' && what !== 'set' || reply.card) return
+    for (const owned of this.#owned.keys()) {
+      if ((owned + '/').startsWith(path + '/')) this.#owned.delete(owned)
+    }
+    if (restore) this.#owned.set(path, restore)
+  }
+
+  #send(text) {
+    if (this.#ready) this.#socket.send(text)
+  }
+
+  async #hello() {
+    try {
+      return encode({ id: 0, do: 'hello', token: await this.#token(), session: this.#session })
+    } catch (error) {
+      console.error('tinrat: no token:', error)
+    }
+  }
+
+  async #connect() {
+    const hello = await this.#hello()
+    if (this.#closed) return
+    if (!hello) return this.#retry()
+    const socket = this.#socket = new WebSocket(this.#url)
+    let quiet = 0 // checks since the last message
+    socket.onopen = () => socket.send(hello)
+    socket.onmessage = event => {
+      quiet = 0
+      this.#alive = true
+      if (socket === this.#socket) this.#receive(JSON.parse(event.data))
+    }
+    socket.onclose = () => {
+      if (socket === this.#socket) this.#retry()
+    }
+    // A connection can die without a close event, and browsers hide the server's pings.
+    // So ask for something small now and then. Stopping a watch that isn't there will do.
+    this.#timer = setInterval(() => {
+      // A big result on a slow line only counts once all of it is here.
+      if (quiet++ < (this.#alive && this.#loading() ? 8 : 1)) {
+        this.#probe()
+      } else {
+        socket.close()
+        this.#retry()
+      }
+    }, 40000)
+  }
+
+  #probe() {
+    this.#send(encode({ id: ++this.#lastID, do: 'unwatch' }))
+  }
+
+  // #expect goes before a request with a possibly big answer. The probe shows whether the connection still
+  // works, because only then it is worth waiting long for the rest.
+  #expect() {
+    if (this.#loading()) return
+    this.#alive = false
+    this.#probe()
+  }
+
+  #loading() {
+    return [...this.#asked.values()].some(asked => asked.do === 'get') ||
+      [...this.#watches.values()].some(watch => watch.waiting)
+  }
+
+  // A new token on the same connection keeps the watches going. If this fails, the token expires and
+  // the client connects again.
+  async #renew() {
+    const socket = this.#socket
+    const hello = await this.#hello()
+    if (hello && socket === this.#socket) this.#send(hello)
+  }
+
+  #retry() {
+    clearTimeout(this.#timer)
+    clearTimeout(this.#renewal)
+    this.#socket = undefined
+    this.#ready = false
+    if (this.#closed) return
+    // Random, so that clients don't all come back at once after a server restart.
+    this.#timer = setTimeout(() => this.#connect(), Math.random() * Math.min(30000, 500 * 2 ** this.#tries++))
+  }
+
+  #receive(message) {
+    // A renewed token can be for another user, and that takes a new connection.
+    if (message.error === 'token expired' || message.error && message.id === 0 && this.#ready) {
+      this.#socket.close()
+      this.#retry()
+      return
+    }
+    if (message.id === 0) {
+      if (message.error) return this.#refused(new Error(message.error))
+      if (!this.#ready) this.#resume()
+      // Timers can't wait longer than 2^31 ms.
+      this.#renewal = setTimeout(() => this.#renew(), Math.min(Math.max(1000, message.expiresIn * 0.8), 2 ** 31 - 1))
+      return
+    }
+    const watch = this.#watches.get(message.id)
+    if (watch) return this.#update(watch, message)
+    const asked = this.#asked.get(message.id)
+    if (!asked) return
+    this.#asked.delete(message.id)
+    if (message.error) return asked.reject(new Error(message.error))
+    this.#saved(asked, message)
+    asked.resolve(message)
+  }
+
+  #refused(error) {
+    const watches = [...this.#watches.values()]
+    this.#end(error)
+    for (const { callback } of watches) callback(undefined, error)
+  }
+
+  #resume() {
+    this.#ready = true
+    this.#tries = 0
+    this.#alive = false
+    this.#probe()
+    // Unanswered saves go last, because they are newer.
+    for (const text of this.#owned.values()) this.#send(text)
+    for (const { text } of this.#asked.values()) this.#send(text)
+    for (const watch of this.#watches.values()) this.#restart(watch)
+  }
+
+  #restart(watch) {
+    watch.waiting = true
+    this.#send(watch.text)
+  }
+
+  #update(watch, message) {
+    const { query, callback } = watch
+    if (message.error) {
+      this.#watches.delete(message.id)
+      return callback(undefined, new Error(message.error))
+    }
+    if (message.again) return this.#restart(watch)
+    if ('value' in message) {
+      watch.waiting = false
+      return callback(message.value)
+    }
+    if (message.result) {
+      watch.cards = sorted(Object.entries(message.result), query)
+      watch.waiting = false
+    } else {
+      if (watch.waiting) return
+      const cards = new Map(watch.cards)
+      for (const name of message.gone ?? []) cards.delete(name)
+      for (const [name, card] of Object.entries(message.cards ?? {})) cards.set(name, card)
+      const next = sorted(cards, query)
+      const limit = query?.limit || Infinity
+      if (watch.cards.length === limit) {
+        // Past the end of a full list there may be cards the server never sent.
+        const last = watch.cards.at(-1)
+        if (next.length < limit || order(query)(next[limit - 1], last) > 0) return this.#restart(watch)
+      }
+      watch.cards = next.slice(0, limit)
+    }
+    callback(new Map(structuredClone(watch.cards))) // the next result builds on ours
+  }
+}
+
+function encode(message) {
+  const text = JSON.stringify(message)
+  // The server hangs up on a longer message, and then it would be sent again forever.
+  if (new Blob([text]).size > 2 ** 21) throw new Error('message is over 2 MB')
+  return text
+}
+
+const sorted = (cards, query) => [...cards].sort(order(query))
+
+// order compares [name, card] pairs the way the server sorts its keys.
+function order({ where, sort, desc } = {}) {
+  const field = sort || where?.find(([, op]) => op !== '==')?.[0]
+  // Without an index the server reads whole paths, where a slash follows the name.
+  const end = field || where?.length ? '' : '/'
+  const at = card => field.split('/').reduce((value, name) => value[name], card)
+  const sign = desc ? -1 : 1
+  return ([a, cardA], [b, cardB]) =>
+    sign * (field && compare(at(cardA), at(cardB)) || compareText(a + end, b + end))
+}
+
+const types = ['boolean', 'number', 'string']
+
+function compare(a, b) {
+  if (typeof a !== typeof b) return types.indexOf(typeof a) - types.indexOf(typeof b)
+  return typeof a === 'string' ? compareText(a, b) : a - b
+}
+
+// The server sorts text by code point. < would sort by UTF-16 unit, which puts emoji before some letters.
+function compareText(a, b) {
+  let i = 0
+  while (i < a.length && a[i] === b[i]) i++
+  return (a.codePointAt(i) ?? -1) - (b.codePointAt(i) ?? -1)
+}
