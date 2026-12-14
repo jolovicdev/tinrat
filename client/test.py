@@ -1,0 +1,325 @@
+"""Saves, watches and stays online over a connection that keeps dropping. client_test.go runs it."""
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import random
+import sys
+import time
+import types
+from datetime import UTC, datetime, timedelta
+
+import tinrat
+from websockets.asyncio.server import serve
+
+url, secret = sys.argv[1:]
+token_life = 2
+
+# The client waits up to 30 seconds before it tries again. That is too long here.
+tinrat.random = types.SimpleNamespace(random=lambda: random.random() / 20)
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+
+def token(read=("/",), write=("/",), life=None, user="test"):
+    expires = (datetime.now(UTC) + timedelta(seconds=life or token_life)).isoformat()
+    body = b64(json.dumps(dict(user=user, read=read, write=write, expires=expires)).encode())
+    return (body + b"." + b64(hmac.digest(secret.encode(), body, hashlib.sha256))).decode()
+
+
+async def async_token():
+    return token()
+
+
+NAMES = ["a", "a-b", "a b", "ab", "10", "9", "\uffee", "😀", "x", "y", "z"]
+PARIS = ["city", "==", "Paris"]
+QUERIES = [
+    ("/users", {}),
+    ("/users", dict(limit=3)),
+    ("/users", dict(limit=1, desc=True)),
+    ("/users", dict(where=[PARIS])),
+    ("/users", dict(where=[PARIS], sort="age", limit=2)),
+    ("/users", dict(where=[PARIS], sort="age", desc=True, limit=4)),
+    ("/users", dict(where=[["age", ">", 20]], limit=5)),
+    ("/users/a", {}),
+    ("/users/a/address/zip", {}),
+]
+
+
+async def follow(db, path, query, seen, i):
+    async for result in db.watch(path, **query):
+        seen[i] = result
+
+
+async def until(check):
+    for _ in range(200):
+        if await check():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("it never settled")
+
+
+async def fails(request, error):
+    try:
+        await request
+    except error:
+        return
+    raise AssertionError(f"expected {error}")
+
+
+async def refused(request, reason):
+    try:
+        await request
+    except tinrat.Error as error:
+        assert reason in str(error), error
+    else:
+        raise AssertionError(f"expected {reason}")
+
+
+async def main():
+    global token_life
+    async with (
+        tinrat.Tinrat(url, async_token) as saver,
+        tinrat.Tinrat(url, token) as other,
+        tinrat.Tinrat(url, lambda: token(["/users/a"], [])) as guest,
+        tinrat.Tinrat(url, lambda: "nonsense") as stranger,
+        tinrat.Tinrat(url, lambda: token(life=1.5)) as steady,
+    ):
+        async with tinrat.Tinrat(url, token) as online:
+            await online.set("/private/leo/online", True, while_connected=True)
+            seen = {}
+            watches = [
+                asyncio.create_task(follow((saver, other)[i % 2], path, query, seen, i))
+                for i, (path, query) in enumerate(QUERIES)
+            ]
+
+            model = {}
+
+            async def save(count):
+                saves = []
+                for _ in range(count):
+                    name = random.choice(NAMES)
+                    path = "/users/" + name
+                    if random.random() < 0.2:
+                        model.pop(name, None)
+                        saves.append(saver.delete(path))
+                    elif random.random() < 0.4 and name in model:
+                        age = random.choice([1, 20, 30, "old", "\uffee", "😀", False])
+                        model[name] = model[name] | dict(age=age)
+                        saves.append(saver.update(path, dict(age=age)))
+                    else:
+                        model[name] = dict(
+                            city=random.choice(["Paris", "Rome"]),
+                            age=random.randrange(40),
+                            address=dict(zip=random.choice([1, 2])),
+                        )
+                        saves.append(saver.set(path, model[name]))
+                await asyncio.gather(*saves)
+
+            for _ in range(60):
+                await save(20)
+                await asyncio.sleep(0.05)
+            print("settling", flush=True)
+            token_life = 1000
+
+            # Reconnecting restarts every watch, which hides mistakes in the updates. Go on without it for a while.
+            for _ in range(200):
+                await save(1)
+                assert await saver.get("/users") == model
+                for i, (path, query) in enumerate(QUERIES):
+                    want = await saver.get(path, **query)
+
+                    async def settled():
+                        if watches[i].done():
+                            watches[i].result()
+                        same = i in seen and seen[i] == want
+                        return same and (not isinstance(want, dict) or list(seen[i]) == list(want))
+
+                    await until(settled)
+            for watch in watches:
+                watch.cancel()
+
+            calls = []
+
+            async def count():
+                async for result in steady.watch("/private/steady"):
+                    calls.append(result)
+
+            counting = asyncio.create_task(count())
+
+            async def is_online():
+                return await other.get("/private/leo/online") is True
+
+            await until(is_online)
+
+        async def is_gone():
+            return await other.get("/private/leo") is None
+
+        await until(is_gone)
+
+        # The token runs out before the last delete, so the client reconnects, well before its session ends.
+        token_life = 0.5
+        token_time = 0
+
+        async def slow_token():
+            await asyncio.sleep(token_time)
+            return token()
+
+        async with tinrat.Tinrat(url, slow_token) as brief:
+            card = dict(n=1)
+            early = asyncio.create_task(brief.set("/private/c", card))
+            await asyncio.sleep(0)
+            card["n"] = 2
+            await early
+            assert await brief.get("/private/c") == dict(n=1)
+
+            await brief.set("/private/a/online", True, while_connected=True)
+            await brief.update("/private/a", dict(online="away"))
+            await brief.set("/private/b/online", True, while_connected=True)
+            await brief.delete("/private/b")
+            await fails(brief.set("/private/a/online", object()), TypeError)
+            await fails(brief.set("/private/a/online", "x" * 3_000_000), ValueError)
+            await fails(anext(brief.watch("/users", where=[["age", "<", float("inf")]])), ValueError)
+            await brief.set("/private/d", dict(text="ж" * 500_000))
+            await brief.delete("/private/d")
+            await asyncio.sleep(0.6)
+            await brief.delete("/private/b")
+            assert await brief.get("/private") == dict(a=dict(online="away"), c=dict(n=1))
+
+            # Now the token takes so long that the session ends. What it still holds has to come back, and nothing else.
+            await brief.set("/private/d/cursor/x", 1, while_connected=True)
+            await brief.set("/private/d/cursor", dict(x=2), while_connected=False)
+            await other.delete("/private/d")
+            await brief.set("/private/a", dict(city="Rome"))  # keeps the held field
+            big = "x" * 1_500_000
+            await brief.set("/private/e/online", True, while_connected=True)
+            await refused(brief.set("/private/e/online", big, while_connected=True), "card is over")
+            await brief.set("/private/f/online", True, while_connected=True)
+            await asyncio.gather(
+                refused(brief.set("/private/f/online", big, while_connected=True), "card is over"),
+                brief.delete("/private/f/online"),
+            )
+            token_time = 1.5
+            await asyncio.sleep(0.6)
+            await brief.delete("/private/b")
+            assert await brief.get("/private") == dict(
+                a=dict(city="Rome", online=True), c=dict(n=1), e=dict(online=True)
+            )
+
+            cards = await anext(brief.watch("/private"))
+            assert list(cards) == ["a", "c", "e"]
+        token_life = 1000
+
+        # The token was renewed a few times by now, and the watch never had to start again.
+        assert calls == [None]
+        counting.cancel()
+
+        # A save that is cancelled before it is sent never happens.
+        token_time = 0.5
+        async with tinrat.Tinrat(url, slow_token) as late:
+            save = asyncio.create_task(late.set("/private/never/online", True, while_connected=True))
+            await asyncio.sleep(0.1)
+            save.cancel()
+            await late.set("/private/after", dict(n=1))
+            assert await late.get("/private/never") is None
+
+        watch = other.watch("/private")
+        (await anext(watch)).clear()
+        await other.set("/private/e", dict(n=1))
+        assert "c" in await anext(watch)
+
+        # What the app does with its cards or its query is no business of the client.
+        newest = []
+        where = [["age", "<", 0]]
+
+        async def mess():
+            async for cards in other.watch("/users", where=where, limit=2):
+                newest[:] = cards
+                for card in cards.values():
+                    card["age"] = "changed"
+
+        messing = asyncio.create_task(mess())
+        await asyncio.sleep(0)
+        where.clear()
+        for name, age in [("m2", -5), ("m1", -4), ("m3", -3), ("m0", -6)]:
+            await saver.set("/users/" + name, dict(age=age))
+
+        async def newest_is(*names):
+            async def check():
+                return newest == list(names)
+
+            await until(check)
+
+        await newest_is("m0", "m2")
+        await saver.delete("/users/m0")
+        await saver.delete("/users/m2")
+        await newest_is("m1", "m3")
+        messing.cancel()
+        assert "m1" in await other.get("/users", where=None)
+
+        # Many watches ending at once must not hold up the new connection.
+        failing = []
+
+        def unreliable_token():
+            failing.append(len(failing) == 1)
+            if failing[-1]:
+                raise OSError("no token right now")
+            return token(life=1.5)
+
+        async with tinrat.Tinrat(url, unreliable_token) as many:
+            await many.set("/private/many/online", True, while_connected=True)
+            watches = [asyncio.create_task(anext(many.watch("/users", limit=n + 1))) for n in range(20)]
+            for watch in watches:
+                await watch
+            idle = [asyncio.create_task(follow(many, "/users", dict(limit=n + 1), {}, n)) for n in range(20)]
+            await asyncio.sleep(2)
+            started = time.monotonic()
+            await many.get("/users/a")
+            assert time.monotonic() - started < 3
+            for task in idle:
+                task.cancel()
+
+        user = "one"
+        async with tinrat.Tinrat(url, lambda: token(life=1.5, user=user)) as changing:
+            await changing.get("/users/a")
+            user = "two"
+            await asyncio.sleep(1.8)
+            await changing.get("/users/a")
+
+        await guest.get("/users/a")
+        await refused(guest.get("/users/ab"), "not allowed")
+        await refused(guest.set("/users/a", {}), "not allowed")
+        await refused(anext(guest.watch("/users")), "not allowed")
+        await refused(stranger.get("/users/a"), "bad token")
+    await refused(saver.get("/users"), "closed")
+    await dead_lines()
+
+
+async def dead_lines():
+    """Connections that go silent have to be noticed, whatever the client is waiting for."""
+    tinrat.CHECK_EVERY = 0.3
+    connections = []
+
+    async def silent(socket):
+        connections.append(socket)
+        if len(connections) > 1:  # the first one doesn't even answer the hello
+            await socket.recv()
+            await socket.send(json.dumps(dict(id=0, ok=True, expiresIn=60000)))
+        await socket.wait_closed()
+
+    async with serve(silent, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with tinrat.Tinrat(f"ws://127.0.0.1:{port}", token) as db:
+            waiting = asyncio.create_task(db.get("/users"))
+            await asyncio.sleep(2)
+            waiting.cancel()
+        assert len(connections) >= 3, len(connections)
+        for socket in connections:
+            socket.transport.abort()
+
+
+asyncio.run(main())

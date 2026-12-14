@@ -16,6 +16,17 @@ import (
 
 func TestJavaScriptClient(t *testing.T) { testClient(t, "node", "client/test.js") }
 
+func TestPythonClient(t *testing.T) {
+	python := os.Getenv("PYTHON")
+	if python == "" {
+		python = "python3"
+	}
+	if err := exec.Command(python, "-c", "import websockets").Run(); err != nil {
+		t.Skip("needs Python with the websockets package, set PYTHON to choose one")
+	}
+	testClient(t, python, "client/test.py")
+}
+
 // testClient runs a client while its connections drop and the server gets killed.
 func testClient(t *testing.T, program, script string) {
 	t.Parallel()

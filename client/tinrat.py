@@ -1,0 +1,333 @@
+import asyncio
+import inspect
+import json
+import logging
+import random
+import secrets
+from collections import namedtuple
+from copy import deepcopy
+from functools import reduce
+from operator import getitem
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+
+CHECK_EVERY = 40
+
+
+class Error(Exception):
+    """The server refused a request, or the client is closed."""
+
+
+class Tinrat:
+    """A connection that comes back by itself. Use it with `async with`.
+
+    token is a function, plain or async, that returns a fresh token.
+    """
+
+    def __init__(self, url, token):
+        self._url = url
+        self._token = token
+        self._session = secrets.token_hex(16)
+        self._out = None  # texts to send, while the server is listening
+        self._closed = None  # the reason, once there is one
+        self._tries = 0
+        self._alive = False  # whether anything came in since the last _expect
+        self._last_id = 0
+        self._asked = {}  # id -> _Asked without a reply, oldest first
+        self._watches = {}  # id -> _Watch
+        self._owned = {}  # path -> text that sets the field again if the server lost it
+
+    async def __aenter__(self):
+        self._task = asyncio.create_task(self._run())
+        return self
+
+    async def __aexit__(self, *_):
+        self._close(Error("closed"))
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+    async def get(self, path, **query):
+        query = json.loads(json.dumps(query))  # the caller may change theirs before the reply is in
+        reply = await self._ask(dict(do="get", path=path, **query))
+        return reply["value"] if "value" in reply else _sorted(reply["result"], query)
+
+    async def set(self, path, value, while_connected=False):
+        """Replaces what is at the path. Returns the revision the save is in, like every save."""
+        message = dict(do="set", path=path, value=value, whileConnected=while_connected)
+        restore = _encode(id=self._next_id(), restore=True, **message) if while_connected else None
+        return (await self._ask(message, restore))["rev"]
+
+    async def update(self, path, value):
+        return (await self._ask(dict(do="update", path=path, value=value)))["rev"]
+
+    async def delete(self, path):
+        return (await self._ask(dict(do="delete", path=path)))["rev"]
+
+    async def watch(self, path, **query):
+        """Yields the full result now and after changes: a dict of cards for a folder,
+        the value itself for a card or field. A slow reader skips to the newest result."""
+        if self._closed:
+            raise Error(*self._closed.args)
+        id = self._next_id()
+        watch = _Watch(_encode(id=id, do="watch", path=path, **query))
+        self._expect()
+        self._watches[id] = watch
+        self._send(watch.text)
+        try:
+            while True:
+                await watch.changed.wait()
+                watch.changed.clear()
+                if watch.error:
+                    raise watch.error
+                yield deepcopy(watch.result)  # the next result builds on ours
+        finally:
+            if self._watches.pop(id, None):
+                self._send(_encode(id=id, do="unwatch"))
+
+    def _next_id(self):
+        self._last_id += 1
+        return self._last_id
+
+    async def _ask(self, message, restore=None):
+        if self._closed:
+            raise Error(*self._closed.args)
+        id = self._next_id()
+        text = _encode(id=id, **message)
+        if message["do"] == "get":
+            self._expect()
+        reply = asyncio.get_running_loop().create_future()
+        self._asked[id] = _Asked(message, text, restore, reply)
+        self._send(text)
+        return await reply
+
+    def _saved(self, asked, reply):
+        """Keeps _owned the same as what the server holds for this session."""
+        if asked.message["do"] not in ("set", "delete") or "card" in reply:
+            return
+        path = asked.message["path"]
+        for owned in [p for p in self._owned if (p + "/").startswith(path + "/")]:
+            del self._owned[owned]
+        if asked.restore:
+            self._owned[path] = asked.restore
+
+    def _send(self, text):
+        if self._out:
+            self._out.put_nowait(text)
+
+    def _close(self, reason):
+        if self._closed:
+            return
+        self._closed = reason
+        for asked in self._asked.values():
+            if not asked.reply.done():
+                asked.reply.set_exception(reason)
+        for watch in self._watches.values():
+            watch.fail(reason)
+        self._asked.clear()
+        self._watches.clear()
+
+    async def _run(self):
+        while not self._closed:
+            try:
+                await self._talk()
+            except (OSError, WebSocketException):
+                pass
+            except Exception:
+                logging.getLogger("tinrat").exception("connection failed")
+            self._out = None
+            # Random, so that clients don't all come back at once after a server restart.
+            await asyncio.sleep(random.random() * min(60, 2**self._tries) / 2)
+            self._tries += 1
+
+    async def _hello(self):
+        token = self._token()
+        if inspect.isawaitable(token):
+            token = await token
+        return _encode(id=0, do="hello", token=token, session=self._session)
+
+    async def _renew(self, expires_in):
+        """A new token on the same connection keeps the watches going. If this fails, the token expires
+        and the client connects again."""
+        await asyncio.sleep(max(1, expires_in / 1000 * 0.8))
+        try:
+            self._send(await self._hello())
+        except Exception:
+            logging.getLogger("tinrat").exception("no token")
+
+    async def _check(self, socket):
+        """Notices a connection that died without a word, by asking for something small now and then."""
+        self._quiet = 0  # checks since the last message
+        # A big result on a slow line only counts once all of it is here.
+        while self._quiet < (8 if self._alive and self._loading() else 1):
+            self._quiet += 1
+            self._probe()
+            await asyncio.sleep(CHECK_EVERY)
+        socket.transport.abort()
+
+    def _probe(self):
+        self._send(_encode(id=self._next_id(), do="unwatch"))
+
+    def _expect(self):
+        """Goes before a request with a possibly big answer. The probe shows whether the connection still
+        works, because only then it is worth waiting long for the rest."""
+        if not self._loading():
+            self._alive = False
+            self._probe()
+
+    def _loading(self):
+        return any(a.message["do"] == "get" and not a.reply.done() for a in self._asked.values()) or any(
+            watch.waiting for watch in self._watches.values()
+        )
+
+    async def _talk(self):
+        hello = await self._hello()
+        # A full queue would make it stop reading, and then it never sees that the server hung up.
+        # Its pings give up on a slow line, so _check does that job.
+        async with connect(self._url, max_size=None, max_queue=None, close_timeout=1, ping_interval=None) as socket:
+            await socket.send(hello)
+            reply = json.loads(await asyncio.wait_for(socket.recv(), CHECK_EVERY))
+            if reply.get("error") == "token expired":
+                return
+            if "error" in reply:
+                return self._close(Error(reply["error"]))
+            self._tries = 0
+            self._out = asyncio.Queue()
+            self._alive = False
+            self._probe()
+            # Forget what the caller gave up on.
+            self._asked = {id: asked for id, asked in self._asked.items() if not asked.reply.done()}
+            # Unanswered saves go last, because they are newer.
+            for text in self._owned.values():
+                self._send(text)
+            for asked in self._asked.values():
+                self._send(asked.text)
+            for watch in self._watches.values():
+                self._restart(watch)
+            writer = asyncio.create_task(_write(socket, self._out))
+            renewal = asyncio.create_task(self._renew(reply["expiresIn"]))
+            check = asyncio.create_task(self._check(socket))
+            try:
+                async for text in socket:
+                    self._quiet = 0
+                    self._alive = True
+                    message = json.loads(text)
+                    if message.get("error") == "token expired":
+                        return
+                    if message["id"] != 0:
+                        self._receive(message)
+                    elif "error" in message:
+                        return  # a renewed token can be for another user, and that takes a new connection
+                    else:
+                        renewal = asyncio.create_task(self._renew(message["expiresIn"]))
+            finally:
+                writer.cancel()
+                renewal.cancel()
+                check.cancel()
+
+    def _restart(self, watch):
+        watch.waiting = True
+        self._send(watch.text)
+
+    def _receive(self, message):
+        id = message["id"]
+        if watch := self._watches.get(id):
+            if "error" in message:
+                del self._watches[id]
+                watch.fail(Error(message["error"]))
+            elif "again" in message or not watch.update(message):
+                self._restart(watch)
+        elif id in self._asked:
+            asked = self._asked.pop(id)
+            if "error" not in message:
+                self._saved(asked, message)
+            if asked.reply.done():
+                return  # the caller gave up just now
+            if "error" in message:
+                asked.reply.set_exception(Error(message["error"]))
+            else:
+                asked.reply.set_result(message)
+
+
+async def _write(socket, out):
+    try:
+        while True:
+            await socket.send(await out.get())
+    except WebSocketException:
+        pass  # the reader sees it too
+
+
+_Asked = namedtuple("_Asked", "message text restore reply")
+
+
+class _Watch:
+    def __init__(self, text):
+        self.text = text
+        self.query = json.loads(text)
+        self.changed = asyncio.Event()
+        self.waiting = True  # for the first result
+        self.result = None
+        self.error = None
+
+    def fail(self, error):
+        self.error = error
+        self.changed.set()
+
+    def update(self, message):
+        """Returns False if the watch has to start again to get the right result."""
+        if "value" in message:
+            self.result = message["value"]
+            self.waiting = False
+        elif "result" in message:
+            self.result = _sorted(message["result"], self.query)
+            self.waiting = False
+        elif self.waiting:
+            return True
+        else:
+            gone = message.get("gone", ())
+            cards = {name: card for name, card in self.result.items() if name not in gone}
+            cards = _sorted(cards | message.get("cards", {}), self.query)
+            limit = self.query.get("limit")
+            if limit and len(self.result) == limit:
+                # Past the end of a full list there may be cards the server never sent.
+                last = list(self.result.items())[-1]
+                if len(cards) < limit or _after(list(cards.items())[limit - 1], last, self.query):
+                    return False
+            self.result = dict(list(cards.items())[:limit or None])
+        self.changed.set()
+        return True
+
+
+def _encode(**message):
+    text = json.dumps(message, allow_nan=False, ensure_ascii=False)
+    # The server hangs up on a longer message, and then it would be sent again forever.
+    if len(text.encode()) > 2**21:
+        raise ValueError("message is over 2 MB")
+    return text
+
+
+def _sorted(cards, query):
+    return dict(sorted(cards.items(), key=_key(query), reverse=bool(query.get("desc"))))
+
+
+def _after(a, b, query):
+    key = _key(query)
+    return key(a) < key(b) if query.get("desc") else key(a) > key(b)
+
+
+def _key(query):
+    """Sorts (name, card) pairs the way the server sorts its keys."""
+    where = query.get("where") or ()
+    field = query.get("sort") or next((field for field, op, _ in where if op != "=="), None)
+    if not field:
+        # Without an index the server reads whole paths, where a slash follows the name.
+        end = "" if where else "/"
+        return lambda item: item[0] + end
+
+    def key(item):
+        name, card = item
+        value = reduce(getitem, field.split("/"), card)
+        return 0 if isinstance(value, bool) else 2 if isinstance(value, str) else 1, value, name
+
+    return key
