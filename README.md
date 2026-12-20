@@ -1,0 +1,181 @@
+# Tinrat
+
+A small database that tells you when things change.
+
+You store cards in folders and read them back with a path. You can filter a folder, and you can watch any path or filter: you get the result now and again after every change. It is one Go program with one data directory, built on [Pebble](https://github.com/cockroachdb/pebble). Apps talk to it over a WebSocket, from JavaScript or Python.
+
+## Run it
+
+```bash
+go install github.com/jolovicdev/tinrat@latest
+```
+
+Describe your folders in `schema.json`. Each folder lists its indexes, and each index lists fields:
+
+```json
+{
+  "/users": [["city", "age"], ["city", "online"]],
+  "/messages/*": [["sent"]],
+  "/private": []
+}
+```
+
+```bash
+TINRAT_SECRET=change-me tinrat -schema schema.json -dir data -addr :7070
+```
+
+`-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own. Both ask the part that writes, so they fail when saves are stuck. They need no token, so keep that address private.
+
+Tinrat doesn't do TLS, so put a proxy such as Caddy or nginx in front of it.
+
+## Paths
+
+In `/users/leo/address/city`, `/users` is the folder, `leo` is the card and `address/city` is a field. The schema decides where the folder ends. `*` matches any one name, so `/messages/*` covers every room.
+
+- Names can't be empty or contain `/` or a zero byte.
+- A folder can't sit inside another folder's cards.
+- An empty card doesn't exist. Neither does an empty object inside a card.
+- Lists are stored whole and can't be filtered on. Give a list that keeps growing its own folder.
+- Numbers are 64-bit floats, as in JavaScript. Store large IDs as text.
+
+## JavaScript
+
+Copy [client/tinrat.js](client/tinrat.js). It runs in browsers and Node 22, and has no dependencies.
+
+```js
+import { Tinrat } from './tinrat.js'
+
+// Called again whenever the token is about to expire. If it fails, the client tries again later. A token the server refuses ends it.
+const getToken = () => fetch('/token').then(r => r.ok ? r.text() : Promise.reject(r.status))
+
+const db = new Tinrat('wss://db.example.com', getToken)
+
+await db.set('/users/leo', { city: 'Paris', age: 25 })
+await db.update('/users/leo', { age: 26 })       // other fields stay
+await db.delete('/users/leo/age')
+await db.get('/users/leo/city')                  // 'Paris'
+
+const stop = db.watch('/users', { where: [['city', '==', 'Paris']], sort: 'age', limit: 10 }, (cards, error) => {
+  for (const [name, card] of cards ?? []) console.log(name, card)
+})
+
+db.set('/users/leo/online', true, { whileConnected: true })
+```
+
+## Python
+
+```bash
+pip install "tinrat @ git+https://github.com/jolovicdev/tinrat#subdirectory=client"
+```
+
+```python
+async with Tinrat("wss://db.example.com", get_token) as db:
+    await db.set("/users/leo", {"city": "Paris", "age": 25})
+    await db.set("/users/leo/online", True, while_connected=True)
+
+    async for cards in db.watch("/users", where=[["city", "==", "Paris"]], sort="age", limit=10):
+        print(cards)
+```
+
+Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. Reads don't wait for saves, so `await` a save before you read it back.
+
+## Filters
+
+A filter has any number of `==`, then a range (`>`, `>=`, `<`, `<=`) or a `sort` on one more field. `desc` turns the order around and `limit` keeps the first results.
+
+An index must list exactly those fields in that order. Otherwise you get an error that names the missing index. A card is only in an index if it has all of its fields, with no lists or text over 1,024 bytes in them. A range only finds values of the same type, so `age > 20` skips an age stored as text.
+
+You can add an index to a database that has data. It is built while saves go on, and filters that need it are refused until it is ready. An index you take out of the schema is deleted.
+
+## Who is online
+
+A field set with `whileConnected` belongs to the client's session. It goes away 10 seconds after the session's last connection does, so a short loss of Wi-Fi changes nothing. If several sessions set the same field, it stays until the last one is gone.
+
+- Setting the whole card leaves these fields alone.
+- An `update` changes the value, and the session still owns the field.
+- Deleting the field, or setting it without `whileConnected`, ends every session's hold on it, whoever does it.
+- A held object goes away with everything in it, so keep what should last outside it.
+
+After a longer absence or a server restart, the client puts back what it held, with the value of its last `set` with `whileConnected`. It can't know about changes others made meanwhile: a field that somebody else deleted comes back too.
+
+## Tokens
+
+Your app's server decides what each user may read and write, and signs it with `TINRAT_SECRET`:
+
+```js
+import { createHmac } from 'node:crypto'
+
+function token(user) {
+  const body = Buffer.from(JSON.stringify({
+    user,
+    read: ['/users', '/messages/room1'],
+    write: ['/users/' + user, '/messages/room1'],
+    expires: new Date(Date.now() + 15 * 60 * 1000),
+  })).toString('base64url')
+  return body + '.' + createHmac('sha256', process.env.TINRAT_SECRET).update(body).digest('base64url')
+}
+```
+
+Access to a path covers everything below it. Writing `/users/leo/address/city` turns a plain value at `/users/leo/address` into an object. A filter needs access to the whole folder, so fields that only some people may read belong in a folder of their own.
+
+## Protocol
+
+Every message is JSON. The client picks an `id` and each reply carries it. The first message must be `hello`.
+
+```
+{"id":1,"do":"hello","token":"…","session":"f3a9…"}          {"id":1,"ok":true,"rev":1041,"expiresIn":900000}
+{"id":2,"do":"set","path":"/users/leo","value":{…}}          {"id":2,"ok":true,"rev":1042,"card":true}
+{"id":3,"do":"update","path":"/users/leo","value":{…}}       {"id":3,"ok":true,"rev":1043}
+{"id":4,"do":"delete","path":"/users/leo/age"}               {"id":4,"ok":true,"rev":1044}
+{"id":5,"do":"get","path":"/users/leo/city"}                 {"id":5,"rev":1044,"value":"Paris"}
+{"id":6,"do":"watch","path":"/users",
+ "where":[["city","==","Paris"]],"sort":"age"}               {"id":6,"rev":1044,"result":{"leo":{…}}}
+                                                             {"id":6,"rev":1045,"cards":{"kim":{…}},"gone":["leo"]}
+{"id":6,"do":"unwatch"}                                      {"id":6,"ok":true}
+```
+
+- `session` ties a client's connections together. Make it long and random. It only counts together with the token's `user`, so users can't touch each other's sessions.
+- `rev` goes up by one with every batch of saves. A watch message with your save's `rev` or a later one includes your save.
+- A path to a folder answers with `result`, then `cards` and `gone`. A path to one card or field answers with `value`, which is `null` if there is nothing.
+- `{"id":6,"again":true}` means the watch has ended and the client should start it again with the same `id`. It happens after a folder is deleted, or when a client falls more than 10,000 cards or 16 MB behind.
+- With a `limit`, the first result is cut off but later changes are not. The client keeps the list short, and starts the watch again when a card drops out of a full list.
+- `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`.
+- `{"id":2,"error":"…"}` says what went wrong.
+- The reply to a `set` has `"card":true` if it replaced a whole card. Fields that belong to a session stayed then.
+- `"whileConnected":true` goes with a `set`. Adding `"restore":true` puts a field back after the server lost the session, and does nothing if the session never ended. It never replaces another value: one that no session owns stays as it is, and one that another session owns gets this session as a second owner. The clients use that when they reconnect.
+- If a session connects again, saves still on their way over its old connection are refused.
+
+## How it works
+
+One goroutine makes every change. It takes all the saves that are waiting, up to 1,000, writes them as one batch, waits for the disk, tells the watchers and then answers. Reads don't wait for it.
+
+A filter is a range of index keys. When a card changes, its old and new index keys lead straight to the watches it matters to. Clients with the same watch share it, so the writer hands over a change once, however many are watching.
+
+If the disk fails, the server stops instead of serving data that may not be saved. After a crash, the database holds every save that was confirmed. On `SIGTERM` or Ctrl-C it finishes the saves in line and a running backup, then exits.
+
+## Limits
+
+| | |
+| --- | --- |
+| Card | 1 MB, counting 64 bytes extra for every field |
+| One message to the server | 2 MB. A longer one closes the connection. |
+| One read | 16 MB |
+| Watches for one client | 1,000 |
+| Fields held by one session | 1,000 |
+| Objects and lists inside a card | 100 levels deep |
+| Session name | 128 bytes |
+| Line speed | 50 KB a second. Big results don't arrive over slower ones. |
+| Path | 1,024 bytes |
+| Servers | One. Use `-backups` and copy the folders to another machine. |
+
+## Tests
+
+```bash
+go test ./...
+```
+
+The client tests need Node 22 and Python with `websockets`. They run against a real server while the network drops and the server gets killed. Each one is skipped if what it needs is missing.
+
+## License
+
+[MIT](LICENSE)
