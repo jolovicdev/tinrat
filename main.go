@@ -30,8 +30,8 @@ func main() {
 	if *keep < 1 {
 		die(errors.New("-keep must be at least 1"))
 	}
-	if isBackup(*dir, *backups) {
-		die(errors.New("-dir is one of the -backups and would be deleted some day, so copy it somewhere else first"))
+	if inBackup(*dir, *backups) {
+		die(errors.New("-dir is in one of the -backups and would be deleted some day, so copy it somewhere else first"))
 	}
 	text, err := os.ReadFile(*schemaFile)
 	if err != nil {

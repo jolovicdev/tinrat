@@ -43,13 +43,16 @@ func TestBackup(t *testing.T) {
 	for database, is := range map[string]bool{
 		filepath.Join(dir, want[1]):            true,
 		filepath.Join(dir, want[1]) + "/":      true,
+		filepath.Join(dir, want[1], "a", "b"):  true,
+		filepath.Join(dir, want[1]+unfinished): true,
 		link:                                   true,
+		filepath.Join(link, "missing"):         true,
 		filepath.Join(dir, "notes"):            false,
 		filepath.Join(t.TempDir(), want[1]):    false,
 		filepath.Join(dir, "notes", "missing"): false,
 	} {
-		if isBackup(database, dir) != is {
-			t.Errorf("%s is a backup: %v", database, !is)
+		if inBackup(database, dir) != is {
+			t.Errorf("%s is in a backup: %v", database, !is)
 		}
 	}
 

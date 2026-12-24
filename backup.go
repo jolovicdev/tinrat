@@ -36,24 +36,30 @@ func (db *DB) backup(dir string, keep int, now time.Time) error {
 	return nil
 }
 
-// isBackup reports whether the database is one of the backups, which would be deleted some day.
-func isBackup(database, dir string) bool {
+// inBackup reports whether the database is one of the backups or inside one, which would be deleted some day.
+func inBackup(database, dir string) bool {
 	path, err := filepath.Abs(database)
 	if err != nil {
 		return false
 	}
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
-	}
-	if _, err := time.Parse(backupName, filepath.Base(path)); err != nil {
-		return false
-	}
-	parent, err := os.Stat(filepath.Dir(path))
+	backups, err := os.Stat(dir)
 	if err != nil {
 		return false
 	}
-	backups, err := os.Stat(dir)
-	return err == nil && os.SameFile(parent, backups)
+	for ; path != filepath.Dir(path); path = filepath.Dir(path) {
+		// The database may not exist yet, but a folder above it can still be a link.
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+		name := strings.TrimSuffix(filepath.Base(path), unfinished)
+		if _, err := time.Parse(backupName, name); err != nil {
+			continue
+		}
+		if parent, err := os.Stat(filepath.Dir(path)); err == nil && os.SameFile(parent, backups) {
+			return true
+		}
+	}
+	return false
 }
 
 // backupsIn lists the backups, oldest first, and clears away what a crash left unfinished.
