@@ -195,25 +195,33 @@ func (q query) read(r pebble.Reader) (map[string]card, error) {
 }
 
 func (q query) readOne(r pebble.Reader) (card, error) {
-	if q.field != "" {
-		v, err := get(r, "d"+q.cardPath()+"/"+q.field)
-		if v != "" || err != nil {
-			return card{q.field: v}, err
-		}
-	}
 	data, err := r.NewIter(nil)
 	if err != nil {
 		return nil, err
 	}
 	defer data.Close()
-	return readFields(data, q.cardPath(), q.group)
+	c, err := readFields(data, q.cardPath(), q.group)
+	if err != nil {
+		return nil, err
+	}
+	c.settle()
+	if len(c) > 0 || q.field == "" {
+		return c, nil
+	}
+	v, err := get(r, "d"+q.cardPath()+"/"+q.field)
+	if v != "" {
+		c[q.field] = v
+	}
+	return c, err
 }
 
 func readCard(data *pebble.Iterator, path string) (card, error) {
-	return readFields(data, path, "d"+path+"/")
+	c, err := readFields(data, path, "d"+path+"/")
+	c.settle()
+	return c, err
 }
 
-// readFields reads the part of a card whose keys start with prefix.
+// readFields reads the part of a card whose keys start with prefix, just as it is on disk.
 func readFields(data *pebble.Iterator, path, prefix string) (card, error) {
 	c := card{}
 	for ok := data.SeekGE([]byte(prefix)); ok && bytes.HasPrefix(data.Key(), []byte(prefix)); ok = data.Next() {

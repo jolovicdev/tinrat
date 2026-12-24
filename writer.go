@@ -186,19 +186,22 @@ func (db *DB) load(p place) *change {
 	ch := db.changes[path]
 	if ch == nil {
 		c, ok := db.cards[path]
+		settled := c
 		if !ok {
 			data, err := db.pebble.NewIter(nil)
 			if err != nil {
 				die(err)
 			}
-			if c, err = readCard(data, path); err != nil {
+			if c, err = readFields(data, path, "d"+path+"/"); err != nil {
 				die(err)
 			}
 			data.Close()
+			settled = maps.Clone(c)
+			settled.settle()
 			db.cards[path] = c
 			db.cached += len(path) + c.size()
 		}
-		ch = &change{p, c, c}
+		ch = &change{p, c, settled} // what settle removed goes from the disk too
 		db.changes[path] = ch
 	}
 	return ch

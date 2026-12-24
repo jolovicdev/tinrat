@@ -321,8 +321,17 @@ func TestFolderGetsDeeper(t *testing.T) {
 	db.shut(t)
 
 	db = openTest(t, dir, short)
-	defer db.shut(t)
 	db.expect(t, "/notes/leo", `{"text":"y","title":{"title":"z"}}`)
+	db.expect(t, "/notes/leo/title", `{"title":"z"}`)
+	if got := db.folder(t, "/notes", Filter{Sort: "title"}); len(got) != 0 {
+		t.Errorf("the index has %v", got)
+	}
+	db.must(t, "delete", "/notes/leo/title", nil)
+	db.shut(t)
+
+	db = openTest(t, dir, short)
+	defer db.shut(t)
+	db.expect(t, "/notes/leo", `{"text":"y"}`)
 }
 
 func TestLongTextIsNotIndexed(t *testing.T) {

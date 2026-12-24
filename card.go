@@ -60,15 +60,22 @@ func (c card) at(field string) any {
 			}
 			node = child
 		}
-		// A changed schema can leave a value where another card's fields are. The fields win.
-		if node[names[last]] == nil {
-			node[names[last]] = json.RawMessage(v)
-		}
+		node[names[last]] = json.RawMessage(v)
 	}
 	if len(root) == 0 {
 		return nil
 	}
 	return root
+}
+
+// settle removes plain values that have fields below them. A changed schema can leave those on disk.
+func (c card) settle() {
+	for field := range c {
+		for field != "" {
+			field = parent(field)
+			delete(c, field)
+		}
+	}
 }
 
 // part returns the card with only the field and what is below it.
