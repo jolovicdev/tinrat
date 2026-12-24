@@ -18,7 +18,10 @@ import (
 
 // after returns the first key past every key that starts with prefix.
 func after(prefix string) string {
-	b := []byte(strings.TrimRight(prefix, "\xff"))
+	b := []byte(prefix)
+	for b[len(b)-1] == 0xff {
+		b = b[:len(b)-1]
+	}
 	b[len(b)-1]++
 	return string(b)
 }

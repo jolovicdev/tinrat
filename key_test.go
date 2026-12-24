@@ -88,7 +88,7 @@ func checkOrder[T cmp.Ordered](t *testing.T, sorted []T) {
 }
 
 func TestAfter(t *testing.T) {
-	for prefix, want := range map[string]string{"d/users/": "d/users0", "i\x03\xff\xff": "i\x04", "a\x01": "a\x02"} {
+	for prefix, want := range map[string]string{"d/users/": "d/users0", "i\x03\xff\xff": "i\x04", "a\x01": "a\x02", "\x03\xbf\xb9\x99": "\x03\xbf\xb9\x9a"} {
 		if got := after(prefix); got != want {
 			t.Errorf("after(%q) = %q, want %q", prefix, got, want)
 		}
