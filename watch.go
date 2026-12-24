@@ -19,6 +19,7 @@ type message struct {
 	ID        int64           `json:"id"`
 	OK        bool            `json:"ok,omitzero"`
 	Rev       uint64          `json:"rev,omitzero"`
+	User      string          `json:"user,omitzero"`      // whom the token is for
 	Card      bool            `json:"card,omitzero"`      // the save replaced a whole card, so held fields stayed
 	ExpiresIn int64           `json:"expiresIn,omitzero"` // milliseconds until the token does
 	Result    map[string]card `json:"result,omitzero"`

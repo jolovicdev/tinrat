@@ -283,12 +283,29 @@ async def main():
             for task in idle:
                 task.cancel()
 
-        user = "one"
-        async with tinrat.Tinrat(url, lambda: token(life=1.5, user=user)) as changing:
-            await changing.get("/users/a")
-            user = "two"
-            await asyncio.sleep(1.8)
-            await changing.get("/users/a")
+        # The second token is for another user, so the client connects again and asks for a third.
+        tokens = 0
+        switched = asyncio.Event()
+
+        async def changing_token():
+            nonlocal tokens
+            tokens += 1
+            if tokens == 3:
+                switched.set()
+                await asyncio.sleep(0.1)
+            return token(life=1.5, user="one" if tokens == 1 else "two")
+
+        async with tinrat.Tinrat(url, changing_token) as changing:
+            await changing.set("/private/one/online", True, while_connected=True)
+            await switched.wait()
+            await refused(changing.set("/private/late", dict(n=1)), "user changed")
+            await changing.set("/private/two", dict(n=2))
+            assert await changing.get("/private/late") is None
+
+            async def one_is_gone():
+                return await changing.get("/private/one") is None
+
+            await until(one_is_gone)
 
         await guest.get("/users/a")
         await refused(guest.get("/users/ab"), "not allowed")
@@ -308,7 +325,7 @@ async def dead_lines():
         connections.append(socket)
         if len(connections) > 1:  # the first one doesn't even answer the hello
             await socket.recv()
-            await socket.send(json.dumps(dict(id=0, ok=True, expiresIn=60000)))
+            await socket.send(json.dumps(dict(id=0, ok=True, user="test", expiresIn=60000)))
         await socket.wait_closed()
 
     async with serve(silent, "127.0.0.1", 0) as server:

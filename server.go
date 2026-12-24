@@ -320,7 +320,7 @@ func (c *conn) hello(a ask) error {
 		return errors.New("this connection belongs to another user")
 	}
 	r := request{done: func(rev uint64, _ error) {
-		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, ExpiresIn: max(1, time.Until(t.Expires).Milliseconds())})
+		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, User: t.User, ExpiresIn: max(1, time.Until(t.Expires).Milliseconds())})
 	}}
 	if a.Session != "" && c.link == nil {
 		if len(a.Session) > maxSession {

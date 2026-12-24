@@ -122,7 +122,7 @@ func TestProtocol(t *testing.T) {
 	c.send(`{"id":4,"do":"hello","token":"` + token + `","session":"` + strings.Repeat("s", maxSession+1) + `"}`)
 	c.want(`{"id":4,"error":"session is over 128 bytes"}`)
 	c.send(`{"id":5,"do":"hello","token":"` + token + `","session":"s42"}`)
-	c.want(`{"id":5,"ok":true,"rev":2}`)
+	c.want(`{"id":5,"ok":true,"rev":2,"user":"leo"}`)
 
 	bob := signed(Token{User: "bob", Expires: time.Now().Add(time.Hour)})
 	c.send(`{"id":5,"do":"hello","token":"` + bob + `"}`)
@@ -165,7 +165,7 @@ func TestTokenExpires(t *testing.T) {
 	c := dial(t, db)
 	hello := func(id string, d time.Duration, read ...string) {
 		c.send(`{"id":` + id + `,"do":"hello","session":"s","token":"` + signed(Token{User: "leo", Read: read, Expires: time.Now().Add(d)}) + `"}`)
-		c.want(`{"id":` + id + `,"ok":true,"rev":2}`)
+		c.want(`{"id":` + id + `,"ok":true,"rev":2,"user":"leo"}`)
 	}
 	hello("1", 300*time.Millisecond, "/")
 	c.send(`{"id":2,"do":"watch","path":"/users"}`)
@@ -187,7 +187,7 @@ func TestTokenExpires(t *testing.T) {
 	c.want(`{"id":6,"rev":2,"value":null}`)
 	c.send(`{"id":7,"do":"hello","token":"` + signed(Token{User: "leo", Read: []string{"/users"}, Expires: time.Now().Add(time.Hour)}) + `"}`)
 	c.want(`{"id":6,"error":"not allowed to read /private/leo"}`)
-	c.want(`{"id":7,"ok":true,"rev":2}`)
+	c.want(`{"id":7,"ok":true,"rev":2,"user":"leo"}`)
 	db.must(t, "set", "/users/leo/city", "Paris")
 	c.want(`{"id":5,"rev":3,"cards":{"leo":{"city":"Paris"}}}`)
 }
@@ -236,7 +236,7 @@ func TestOneClientCantFillTheLine(t *testing.T) {
 	small, big := dial(t, db), dial(t, db)
 	for _, c := range []testConn{small, big} {
 		c.send(`{"id":1,"do":"hello","token":"` + signed(Token{User: "leo", Write: []string{"/"}, Expires: time.Now().Add(time.Hour)}) + `"}`)
-		c.want(`{"id":1,"ok":true,"rev":2}`)
+		c.want(`{"id":1,"ok":true,"rev":2,"user":"leo"}`)
 	}
 	busy := make(chan struct{})
 	db.requests <- request{do: func() error { <-busy; return nil }}
@@ -296,7 +296,7 @@ func TestSessionAfterSaves(t *testing.T) {
 	c := dial(t, db)
 	hello := `{"id":1,"do":"hello","token":"` + signed(Token{User: "leo", Write: []string{"/"}, Expires: time.Now().Add(time.Hour)}) + `"`
 	c.send(hello + "}")
-	c.want(`{"id":1,"ok":true,"rev":2}`)
+	c.want(`{"id":1,"ok":true,"rev":2,"user":"leo"}`)
 	busy := make(chan struct{})
 	db.requests <- request{do: func() error { <-busy; return nil }}
 	c.send(`{"id":2,"do":"delete","path":"/users/leo"}`)
@@ -306,7 +306,7 @@ func TestSessionAfterSaves(t *testing.T) {
 	close(busy)
 	c.want(`{"id":2,"ok":true,"rev":3}`)
 	c.want(`{"id":3,"ok":true,"rev":3}`)
-	c.want(`{"id":1,"ok":true,"rev":3}`)
+	c.want(`{"id":1,"ok":true,"rev":3,"user":"leo"}`)
 }
 
 func TestTooManyWatches(t *testing.T) {

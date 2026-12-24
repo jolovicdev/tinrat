@@ -171,12 +171,19 @@ const answer = other.get('/users', reused)
 reused.desc = false
 assert.deepEqual([...(await answer).keys()], ['m3', 'm2'])
 
-let user = 'one'
-const changing = new Tinrat(url, () => token(['/'], ['/'], 1500, user))
-await changing.get('/users/a')
-user = 'two'
-await sleep(1800)
-await changing.get('/users/a')
+// The second token is for another user, so the client connects again and asks for a third.
+let tokens = 0
+let unanswered
+const changing = new Tinrat(url, () => {
+  if (++tokens === 3) unanswered = assert.rejects(changing.set('/private/late', { n: 1 }), /user changed/)
+  return token(['/'], ['/'], 1500, tokens === 1 ? 'one' : 'two')
+})
+await changing.set('/private/one/online', true, { whileConnected: true })
+await until(() => assert(unanswered))
+await unanswered
+await changing.set('/private/two', { n: 2 })
+assert.equal(await changing.get('/private/late'), null)
+await until(async () => assert.equal(await changing.get('/private/one'), null))
 changing.close()
 
 const guest = new Tinrat(url, () => token(['/users/a'], []))

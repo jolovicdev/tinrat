@@ -2,6 +2,7 @@ export class Tinrat {
   #url
   #token
   #session = [...crypto.getRandomValues(new Uint32Array(4))].map(n => n.toString(36)).join('')
+  #user // whom the server last knew us as
   #socket
   #ready = false
   #alive = false // whether anything came in since the last #expect
@@ -66,9 +67,13 @@ export class Tinrat {
     clearTimeout(this.#timer)
     clearTimeout(this.#renewal)
     this.#socket?.close()
+    this.#rejectAsked(reason)
+    this.#watches.clear()
+  }
+
+  #rejectAsked(reason) {
     for (const { reject } of this.#asked.values()) reject(reason)
     this.#asked.clear()
-    this.#watches.clear()
   }
 
   async #ask(message, restore) {
@@ -175,7 +180,7 @@ export class Tinrat {
     }
     if (message.id === 0) {
       if (message.error) return this.#refused(new Error(message.error))
-      if (!this.#ready) this.#resume()
+      if (!this.#ready) this.#resume(message.user)
       // Timers can't wait longer than 2^31 ms.
       this.#renewal = setTimeout(() => this.#renew(), Math.min(Math.max(1000, message.expiresIn * 0.8), 2 ** 31 - 1))
       return
@@ -196,7 +201,13 @@ export class Tinrat {
     for (const { callback } of watches) callback(undefined, error)
   }
 
-  #resume() {
+  #resume(user) {
+    // What one user asked for must not be done in the name of another.
+    if (this.#user !== undefined && this.#user !== user) {
+      this.#rejectAsked(new Error('the user changed before the reply came'))
+      this.#owned.clear()
+    }
+    this.#user = user
     this.#ready = true
     this.#tries = 0
     this.#alive = false

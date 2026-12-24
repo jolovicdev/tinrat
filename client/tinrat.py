@@ -30,6 +30,7 @@ class Tinrat:
         self._url = url
         self._token = token
         self._session = secrets.token_hex(16)
+        self._user = None  # whom the server last knew us as
         self._out = None  # texts to send, while the server is listening
         self._closed = None  # the reason, once there is one
         self._tries = 0
@@ -120,13 +121,16 @@ class Tinrat:
         if self._closed:
             return
         self._closed = reason
+        self._fail_asked(reason)
+        for watch in self._watches.values():
+            watch.fail(reason)
+        self._watches.clear()
+
+    def _fail_asked(self, reason):
         for asked in self._asked.values():
             if not asked.reply.done():
                 asked.reply.set_exception(reason)
-        for watch in self._watches.values():
-            watch.fail(reason)
         self._asked.clear()
-        self._watches.clear()
 
     async def _run(self):
         while not self._closed:
@@ -192,6 +196,11 @@ class Tinrat:
                 return
             if "error" in reply:
                 return self._close(Error(reply["error"]))
+            # What one user asked for must not be done in the name of another.
+            if self._user not in (None, reply["user"]):
+                self._fail_asked(Error("the user changed before the reply came"))
+                self._owned.clear()
+            self._user = reply["user"]
             self._tries = 0
             self._out = asyncio.Queue()
             self._alive = False

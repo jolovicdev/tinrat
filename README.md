@@ -77,7 +77,7 @@ async with Tinrat("wss://db.example.com", get_token) as db:
         print(cards)
 ```
 
-Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. Reads don't wait for saves, so `await` a save before you read it back.
+Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. If the new token is for another user, whatever had no reply yet fails instead, though it may have been saved, and held fields aren't put back. Watches go on as the new user. Reads don't wait for saves, so `await` a save before you read it back.
 
 ## Filters
 
@@ -123,7 +123,7 @@ Access to a path covers everything below it. Writing `/users/leo/address/city` t
 Every message is JSON. The client picks an `id` and each reply carries it. The first message must be `hello`.
 
 ```
-{"id":1,"do":"hello","token":"…","session":"f3a9…"}          {"id":1,"ok":true,"rev":1041,"expiresIn":900000}
+{"id":1,"do":"hello","token":"…","session":"f3a9…"}          {"id":1,"ok":true,"rev":1041,"user":"leo","expiresIn":900000}
 {"id":2,"do":"set","path":"/users/leo","value":{…}}          {"id":2,"ok":true,"rev":1042,"card":true}
 {"id":3,"do":"update","path":"/users/leo","value":{…}}       {"id":3,"ok":true,"rev":1043}
 {"id":4,"do":"delete","path":"/users/leo/age"}               {"id":4,"ok":true,"rev":1044}
