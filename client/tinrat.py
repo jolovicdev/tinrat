@@ -296,14 +296,17 @@ class _Watch:
         else:
             gone = message.get("gone", ())
             cards = {name: card for name, card in self.result.items() if name not in gone}
-            cards = _sorted(cards | message.get("cards", {}), self.query)
+            cards |= message.get("cards", {})
+            key = _key(self.query)
+            desc = bool(self.query.get("desc"))
+            items = sorted(cards.items(), key=key, reverse=desc)
             limit = self.query.get("limit")
             if limit and len(self.result) == limit:
                 # Past the end of a full list there may be cards the server never sent.
-                last = list(self.result.items())[-1]
-                if len(cards) < limit or _after(list(cards.items())[limit - 1], last, self.query):
+                last = next(reversed(self.result.items()))
+                if len(items) < limit or (key(items[limit - 1]) < key(last) if desc else key(items[limit - 1]) > key(last)):
                     return False
-            self.result = dict(list(cards.items())[:limit or None])
+            self.result = dict(items[:limit or None])
         self.changed.set()
         return True
 
@@ -311,18 +314,13 @@ class _Watch:
 def _encode(**message):
     text = json.dumps(message, allow_nan=False, ensure_ascii=False)
     # The server hangs up on a longer message, and then it would be sent again forever.
-    if len(text.encode()) > 2**21:
+    if len(text) > 2**21 or (len(text) > 2**19 and len(text.encode()) > 2**21):
         raise ValueError("message is over 2 MB")
     return text
 
 
 def _sorted(cards, query):
     return dict(sorted(cards.items(), key=_key(query), reverse=bool(query.get("desc"))))
-
-
-def _after(a, b, query):
-    key = _key(query)
-    return key(a) < key(b) if query.get("desc") else key(a) > key(b)
 
 
 def _key(query):
@@ -334,9 +332,11 @@ def _key(query):
         end = "" if where else "/"
         return lambda item: item[0] + end
 
+    parts = field.split("/")
+
     def key(item):
         name, card = item
-        value = reduce(getitem, field.split("/"), card)
+        value = reduce(getitem, parts, card)
         return 0 if isinstance(value, bool) else 2 if isinstance(value, str) else 1, value, name
 
     return key

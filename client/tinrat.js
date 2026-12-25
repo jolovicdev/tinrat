@@ -64,7 +64,7 @@ export class Tinrat {
   #end(reason) {
     if (this.#closed) return
     this.#closed = reason
-    clearTimeout(this.#timer)
+    clearInterval(this.#timer)
     clearTimeout(this.#renewal)
     this.#socket?.close()
     this.#rejectAsked(reason)
@@ -116,9 +116,10 @@ export class Tinrat {
     let quiet = 0 // checks since the last message
     socket.onopen = () => socket.send(hello)
     socket.onmessage = event => {
+      if (socket !== this.#socket) return
       quiet = 0
       this.#alive = true
-      if (socket === this.#socket) this.#receive(JSON.parse(event.data))
+      this.#receive(JSON.parse(event.data))
     }
     socket.onclose = () => {
       if (socket === this.#socket) this.#retry()
@@ -149,8 +150,9 @@ export class Tinrat {
   }
 
   #loading() {
-    return [...this.#asked.values()].some(asked => asked.do === 'get') ||
-      [...this.#watches.values()].some(watch => watch.waiting)
+    for (const asked of this.#asked.values()) if (asked.do === 'get') return true
+    for (const watch of this.#watches.values()) if (watch.waiting) return true
+    return false
   }
 
   // A new token on the same connection keeps the watches going. If this fails, the token expires and
@@ -162,7 +164,7 @@ export class Tinrat {
   }
 
   #retry() {
-    clearTimeout(this.#timer)
+    clearInterval(this.#timer)
     clearTimeout(this.#renewal)
     this.#socket = undefined
     this.#ready = false
@@ -242,12 +244,13 @@ export class Tinrat {
       const cards = new Map(watch.cards)
       for (const name of message.gone ?? []) cards.delete(name)
       for (const [name, card] of Object.entries(message.cards ?? {})) cards.set(name, card)
-      const next = sorted(cards, query)
+      const cmp = order(query)
+      const next = [...cards].sort(cmp)
       const limit = query?.limit || Infinity
       if (watch.cards.length === limit) {
         // Past the end of a full list there may be cards the server never sent.
         const last = watch.cards.at(-1)
-        if (next.length < limit || order(query)(next[limit - 1], last) > 0) return this.#restart(watch)
+        if (next.length < limit || cmp(next[limit - 1], last) > 0) return this.#restart(watch)
       }
       watch.cards = next.slice(0, limit)
     }
@@ -258,7 +261,9 @@ export class Tinrat {
 function encode(message) {
   const text = JSON.stringify(message)
   // The server hangs up on a longer message, and then it would be sent again forever.
-  if (new Blob([text]).size > 2 ** 21) throw new Error('message is over 2 MB')
+  if (text.length > 2 ** 21 || text.length * 3 > 2 ** 21 && new Blob([text]).size > 2 ** 21) {
+    throw new Error('message is over 2 MB')
+  }
   return text
 }
 
@@ -267,9 +272,10 @@ const sorted = (cards, query) => [...cards].sort(order(query))
 // order compares [name, card] pairs the way the server sorts its keys.
 function order({ where, sort, desc } = {}) {
   const field = sort || where?.find(([, op]) => op !== '==')?.[0]
+  const parts = field?.split('/')
   // Without an index the server reads whole paths, where a slash follows the name.
   const end = field || where?.length ? '' : '/'
-  const at = card => field.split('/').reduce((value, name) => value[name], card)
+  const at = card => parts.reduce((value, name) => value[name], card)
   const sign = desc ? -1 : 1
   return ([a, cardA], [b, cardB]) =>
     sign * (field && compare(at(cardA), at(cardB)) || compareText(a + end, b + end))

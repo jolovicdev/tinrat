@@ -198,5 +198,51 @@ const unknown = new Promise(resolve => stranger.watch('/users', {}, (_, error) =
 await assert.rejects(stranger.get('/users/a'), /bad token/)
 assert.match((await unknown).message, /bad token/)
 
+await assert.rejects(other.set('/private/e/online', 'ж'.repeat(1_050_000)), /over 2 MB/)
+await assert.rejects(other.set('/private/e/online', '😀'.repeat(1_050_000)), /over 2 MB/)
+await assert.rejects(other.set('/private/e/online', '€'.repeat(699_000)), /card is over/)
+await assert.rejects(other.set('/private/e/online', '€'.repeat(698_000)), /card is over/)
+
 for (const db of [saver, other, guest]) db.close()
 await assert.rejects(saver.get('/users'), /closed/)
+
+// A late message from a replaced socket must not reset liveness for the new socket.
+const realWebSocket = globalThis.WebSocket
+const realSetInterval = globalThis.setInterval
+const realClearInterval = globalThis.clearInterval
+const sockets = []
+const ticks = []
+const cleared = []
+globalThis.WebSocket = class {
+  closed = false
+  constructor() { sockets.push(this) }
+  send() {}
+  close() { this.closed = true }
+}
+globalThis.setInterval = f => ({ id: ticks.push(f) })
+globalThis.clearInterval = h => cleared.push(h)
+let staleClient
+try {
+  staleClient = new Tinrat('ws://unused', () => 'tok')
+  await until(() => assert.equal(sockets.length, 1))
+  const [first] = sockets
+  first.onopen()
+  first.onmessage({ data: JSON.stringify({ id: 0, user: 'test', expiresIn: 60000 }) })
+  staleClient.get('/users').catch(() => {})
+  first.onclose()
+  await until(() => assert.equal(sockets.length, 2))
+  const [, second] = sockets
+  second.onopen()
+  second.onmessage({ data: JSON.stringify({ id: 0, user: 'test', expiresIn: 60000 }) })
+  first.onmessage({ data: JSON.stringify({ id: 999 }) })
+  ticks[1]()
+  ticks[1]()
+  assert.equal(second.closed, true)
+  assert.equal(cleared.some(h => h?.id === 1), true)
+  assert.equal(cleared.some(h => h?.id === 2), true)
+} finally {
+  staleClient?.close()
+  globalThis.WebSocket = realWebSocket
+  globalThis.setInterval = realSetInterval
+  globalThis.clearInterval = realClearInterval
+}

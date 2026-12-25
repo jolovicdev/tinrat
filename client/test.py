@@ -313,7 +313,53 @@ async def main():
         await refused(anext(guest.watch("/users")), "not allowed")
         await refused(stranger.get("/users/a"), "bad token")
     await refused(saver.get("/users"), "closed")
+    watch_updates()
     await dead_lines()
+
+
+def watch_updates():
+    """Incremental watch updates preserve tie, limit, desc, and restart semantics."""
+    # Ascending limit with ties on sort field.
+    w = tinrat._Watch(json.dumps(dict(id=1, do="watch", path="/users", sort="age", limit=2)))
+    assert w.update(dict(result=dict(b=dict(age=10), a=dict(age=10))))
+    assert list(w.result) == ["a", "b"]
+    # Equal to last stays full without restart.
+    assert w.update(dict(cards=dict(c=dict(age=10))))
+    assert list(w.result) == ["a", "b"]
+    # Last item moving worse triggers restart.
+    assert not w.update(dict(cards=dict(b=dict(age=11))))
+    # Deleting below limit triggers restart.
+    assert not w.update(dict(gone=["b"]))
+
+    # Descending limit with nested sort field and ties.
+    w = tinrat._Watch(json.dumps(dict(id=2, do="watch", path="/users", sort="meta/score", desc=True, limit=2)))
+    assert w.update(dict(result=dict(b=dict(meta=dict(score=10)), c=dict(meta=dict(score=10)))))
+    assert list(w.result) == ["c", "b"]
+    # New item sorting before current last replaces without restart.
+    assert w.update(dict(cards=dict(d=dict(meta=dict(score=10)))))
+    assert list(w.result) == ["d", "c"]
+    # First item dropping below last triggers restart.
+    assert not w.update(dict(cards=dict(d=dict(meta=dict(score=9)))))
+
+    # Unbounded watch (limit=0) and under-limit watch accept emptying without restart.
+    w = tinrat._Watch(json.dumps(dict(id=3, do="watch", path="/users", limit=0)))
+    assert w.update(dict(result=dict(a=dict(age=1))))
+    assert w.update(dict(gone=["a"]))
+    assert w.result == {}
+    w = tinrat._Watch(json.dumps(dict(id=4, do="watch", path="/users", limit=3)))
+    assert w.update(dict(result=dict(a=dict(age=1))))
+    assert w.update(dict(gone=["a"]))
+    assert w.result == {}
+
+    # UTF-8 length boundary checks for _encode.
+    assert tinrat._encode(value="😀" * 500_000)
+    for bad in ("ж" * 1_050_000, "x" * 2_200_000):
+        try:
+            tinrat._encode(value=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ValueError for oversized message")
 
 
 async def dead_lines():
