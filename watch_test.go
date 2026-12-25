@@ -731,6 +731,36 @@ func TestLimitedWatchOverMaxTop(t *testing.T) {
 	})
 }
 
+func TestClientsShareText(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	defer db.shut(t)
+
+	for i, path := range []string{"/users", "/users/leo", "/users/leo/city"} {
+		a, b := newOutbox(), newOutbox()
+		for _, o := range []*outbox{a, b} {
+			defer db.unwatch(db.mustWatch(t, o, 1, path, Filter{}))
+			o.take()
+		}
+		db.must(t, "set", "/users/leo", map[string]any{"city": i})
+		var texts []*byte
+		for _, o := range []*outbox{a, b} {
+			m := mustTakeOne(t, o)
+			v := m.Value
+			if v == nil {
+				v = m.Cards["leo"]
+			}
+			text, err := v.MarshalJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts = append(texts, &text[0])
+		}
+		if texts[0] != texts[1] {
+			t.Errorf("two clients watching %s got a text of their own", path)
+		}
+	}
+}
+
 func TestLimitedWatchSecondViewerJoin(t *testing.T) {
 	db := openTest(t, t.TempDir(), testSchema)
 	defer db.shut(t)
