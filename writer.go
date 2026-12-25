@@ -25,7 +25,7 @@ type DB struct {
 	waiting  []request
 	cards    map[string]card // recently used, by card path
 	cached   int             // bytes in cards
-	lives    map[string]map[span]*live
+	lives    map[string]map[liveKey]*live
 	sessions map[string]*session
 	owners   map[string]map[string]map[string]bool // sessions that own a field, by card path and field
 }
@@ -65,7 +65,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 		batch:    p.NewBatch(),
 		changes:  map[string]*change{},
 		cards:    map[string]card{},
-		lives:    map[string]map[span]*live{},
+		lives:    map[string]map[liveKey]*live{},
 		sessions: map[string]*session{},
 		owners:   map[string]map[string]map[string]bool{},
 	}

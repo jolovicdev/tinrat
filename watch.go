@@ -1,7 +1,6 @@
 package main
 
 import (
-	"maps"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -30,11 +29,27 @@ type message struct {
 	Error     string          `json:"error,omitzero"`
 }
 
+// liveKey separates limited watches by direction and limit while unlimited watches share by span.
+type liveKey struct {
+	span
+	desc  bool
+	limit int
+}
+
+func (q query) liveKey() liveKey {
+	if q.limit == 0 {
+		return liveKey{span: q.span}
+	}
+	return liveKey{span: q.span, desc: q.desc, limit: q.limit}
+}
+
 // live is one query that any number of clients watch.
 // The writer leaves news in it and moves on. Its own goroutine passes the news to the watches.
 type live struct {
 	query
-	watches int // the writer's count
+	watches int               // the writer's count
+	inTop   map[string]string // writer's top-K: card name -> sort key (when limit > 0)
+	worst   entry             // writer's K-th best entry (when len(inTop) > 0)
 	wake    chan struct{}
 
 	mu           sync.Mutex
@@ -84,66 +99,6 @@ func (l *live) run(db *DB) {
 	}
 }
 
-// notify works backwards from each changed card to the live queries it matters to.
-func (db *DB) notify() {
-	if len(db.lives) == 0 {
-		return
-	}
-	news := map[*live]map[string]card{}
-	for _, ch := range db.changes {
-		tell := func(group, key string, c card) {
-			for s, l := range db.lives[group] {
-				if l.index != nil && (key < s.lo || key >= s.hi) {
-					continue
-				}
-				if news[l] == nil {
-					news[l] = map[string]card{}
-				}
-				news[l][ch.card] = c
-			}
-		}
-		tell("d"+ch.dir+"/", "", ch.new)
-		tell("d"+ch.cardPath()+"/", "", ch.new)
-		for group := range ch.fieldGroups() {
-			tell(group, "", ch.new)
-		}
-		for _, x := range ch.indexes {
-			// Old matches go first, so a card that still matches ends up as sent, not gone.
-			was, start, stop := x.key(ch.dir, ch.card, ch.old)
-			tell(was[:start], was, nil)
-			tell(was[:stop], was, nil)
-			is, start, stop := x.key(ch.dir, ch.card, ch.new)
-			tell(is[:start], is, ch.new)
-			tell(is[:stop], is, ch.new)
-		}
-	}
-	for l, cards := range news {
-		l.tell(func() {
-			if l.cards == nil {
-				l.cards = map[string]card{}
-			}
-			maps.Copy(l.cards, cards)
-			l.rev = db.rev
-		})
-	}
-}
-
-// fieldGroups returns the group of every changed field and of the objects around it.
-func (ch *change) fieldGroups() map[string]bool {
-	groups := map[string]bool{}
-	for _, c := range []card{ch.old, ch.new} {
-		for field := range c {
-			if ch.old[field] == ch.new[field] {
-				continue
-			}
-			for ; field != ""; field = parent(field) {
-				groups["d"+ch.cardPath()+"/"+field+"/"] = true
-			}
-		}
-	}
-	return groups
-}
-
 // watch is one client's view of a live query. Its outbox's lock guards the fields after out.
 type watch struct {
 	query
@@ -165,13 +120,17 @@ func (db *DB) watch(w *watch) error {
 	var snapshot *pebble.Snapshot
 	registered := make(chan struct{})
 	db.requests <- request{done: func(rev uint64, _ error) {
-		l := db.lives[w.group][w.span]
+		lk := w.liveKey()
+		l := db.lives[w.group][lk]
 		if l == nil {
 			l = &live{query: w.query, wake: make(chan struct{}, 1)}
-			if db.lives[w.group] == nil {
-				db.lives[w.group] = map[span]*live{}
+			if l.limit > 0 {
+				l.initTop(db.pebble)
 			}
-			db.lives[w.group][w.span] = l
+			if db.lives[w.group] == nil {
+				db.lives[w.group] = map[liveKey]*live{}
+			}
+			db.lives[w.group][lk] = l
 			go l.run(db)
 		}
 		l.watches++
@@ -213,8 +172,9 @@ func (db *DB) unwatch(w *watch) {
 }
 
 func (db *DB) forget(l *live) {
-	if db.lives[l.group][l.span] == l {
-		delete(db.lives[l.group], l.span)
+	lk := l.liveKey()
+	if db.lives[l.group][lk] == l {
+		delete(db.lives[l.group], lk)
 		if len(db.lives[l.group]) == 0 {
 			delete(db.lives, l.group)
 		}

@@ -138,7 +138,7 @@ Every message is JSON. The client picks an `id` and each reply carries it. The f
 - `rev` goes up by one with every batch of saves. A watch message with your save's `rev` or a later one includes your save.
 - A path to a folder answers with `result`, then `cards` and `gone`. A path to one card or field answers with `value`, which is `null` if there is nothing.
 - `{"id":6,"again":true}` means the watch has ended and the client should start it again with the same `id`. It happens after a folder is deleted, or when a client falls more than 10,000 cards or 16 MB behind.
-- With a `limit`, the first result is cut off but later changes are not. The client keeps the list short, and starts the watch again when a card drops out of a full list.
+- With a `limit`, only the top results are sent initially and after changes. A client can still restart the watch when a card drops out of a full list.
 - `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`.
 - `{"id":2,"error":"…"}` says what went wrong.
 - The reply to a `set` has `"card":true` if it replaced a whole card. Fields that belong to a session stayed then.
