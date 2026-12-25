@@ -107,11 +107,11 @@ func (db *DB) recorded(r indexRecord) *index {
 	return nil
 }
 
-func (db *DB) recordIndexes() {
+func (db *DB) recordIndexes(ready ...*index) {
 	records := []indexRecord{}
 	for _, f := range db.folders {
 		for _, x := range f.indexes {
-			records = append(records, indexRecord{f.pattern, x.fields, x.number, x.ready.Load()})
+			records = append(records, indexRecord{f.pattern, x.fields, x.number, x.ready.Load() || slices.Contains(ready, x)})
 		}
 	}
 	text, err := json.Marshal(records)
@@ -153,28 +153,24 @@ func (db *DB) build(f *folder, x *index, from string) string {
 	return ""
 }
 
-// finish opens the index to queries. Once the server runs, its keys must be committed already.
-func (db *DB) finish(x *index) {
-	x.ready.Store(true)
-	db.recordIndexes()
-}
-
 func (db *DB) buildRest(f *folder, x *index, from string) {
 	name := f.pattern + " by " + strings.Join(x.fields, ", ")
 	say("tinrat", "index", name, " is being built")
 	began := time.Now()
 	built := make(chan struct{}, 1)
-	step := func(do func()) {
+	for from != "" {
 		db.requests <- request{
 			alone: true,
-			do:    func() error { do(); return nil },
+			do:    func() error { from = db.build(f, x, from); return nil },
 			done:  func(uint64, error) { built <- struct{}{} },
 		}
 		<-built
 	}
-	for from != "" {
-		step(func() { from = db.build(f, x, from) })
+	db.requests <- request{
+		alone: true,
+		do:    func() error { db.recordIndexes(x); return nil },
+		done:  func(uint64, error) { x.ready.Store(true); built <- struct{}{} },
 	}
-	step(func() { db.finish(x) })
+	<-built
 	say("tinrat", "index", name, " is ready after ", time.Since(began).Round(time.Millisecond))
 }

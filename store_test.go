@@ -2,11 +2,14 @@ package main
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -301,6 +304,94 @@ func TestReopenDuringBuild(t *testing.T) {
 	if text, _ := get(db.pebble, "m/indexes"); !strings.Contains(text, `"ready":true`) {
 		t.Errorf("the index isn't marked ready: %s", text)
 	}
+}
+
+func TestIndexReadyAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	total := 4 * buildStep
+	db := openTest(t, dir, Schema{"/users": {}, "/notes": {}})
+	for i := range total {
+		if err := db.do("set", fmt.Sprintf("/users/%d", i), map[string]any{"age": i}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 5 {
+		if err := db.do("set", fmt.Sprintf("/notes/%d", i), map[string]any{"title": fmt.Sprintf("n%d", i)}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.shut(t)
+
+	readReady := func() (map[string]bool, error) {
+		text, err := get(db.pebble, "m/indexes")
+		if err != nil {
+			return nil, err
+		}
+		var records []indexRecord
+		if err := json.Unmarshal([]byte(text), &records); err != nil {
+			return nil, err
+		}
+		ready := make(map[string]bool, len(records))
+		for _, r := range records {
+			ready[r.Folder] = r.Ready
+		}
+		return ready, nil
+	}
+
+	db = openTest(t, dir, Schema{"/users": {{"age"}}, "/notes": {{"title"}}})
+	defer db.shut(t)
+	if ready, err := readReady(); err != nil || !ready["/notes"] {
+		t.Fatalf("/notes ready on disk after Open: %v, err=%v", ready, err)
+	}
+
+	p, err := db.place("/users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	failed := make(chan string, 8)
+	for range 8 {
+		wg.Go(func() {
+			for {
+				q, err := p.query(Filter{Sort: "age"})
+				if err != nil {
+					runtime.Gosched()
+					continue
+				}
+				ready, err := readReady()
+				if err != nil {
+					failed <- fmt.Sprintf("read m/indexes: %v", err)
+					return
+				}
+				if !ready["/users"] {
+					failed <- fmt.Sprintf("indexed query succeeded before /users was ready on disk: %v", ready)
+					return
+				}
+				cards, _, err := db.get(q)
+				if err != nil {
+					failed <- fmt.Sprintf("db.get: %v", err)
+					return
+				}
+				if len(cards) != total {
+					failed <- fmt.Sprintf("got %d cards, want %d", len(cards), total)
+					return
+				}
+				return
+			}
+		})
+	}
+	wg.Wait()
+	close(failed)
+	for msg := range failed {
+		t.Error(msg)
+	}
+
+	db.sync()
+	ready, err := readReady()
+	if err != nil || !ready["/users"] || !ready["/notes"] {
+		t.Fatalf("final m/indexes ready state: %v, err=%v", ready, err)
+	}
+	checkIndexes(t, db)
 }
 
 // TestFolderGetsDeeper runs with cards in /notes, then with /notes/*, then goes back.
