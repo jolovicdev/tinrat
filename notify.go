@@ -165,7 +165,7 @@ func (l *live) apply(r pebble.Reader, data **pebble.Iterator, events map[string]
 			}
 			added[name] = true
 			membership = true
-		} else if name == oldWorst.name && e.key != oldKey {
+		} else if (name == oldWorst.name && e.key != oldKey) || (!wasFull && l.better(oldWorst.key, e.key)) {
 			membership = true
 		}
 		l.inTop[name] = e.key

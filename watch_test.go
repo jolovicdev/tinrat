@@ -519,6 +519,52 @@ func TestLimitedWatchTopK(t *testing.T) {
 	prefixAsc.next(t, `{"id":3,"rev":1,"cards":{"late":{"rating":9999}}}`)
 }
 
+func TestLimitedWatchNonFullWorstUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		desc     bool
+		best     int
+		oldWorst int
+		worsened int
+	}{
+		{name: "desc", desc: true, best: 2800, oldWorst: 2700, worsened: 2600},
+		{name: "asc", desc: false, best: 2500, oldWorst: 2600, worsened: 2700},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTest(t, t.TempDir(), Schema{"/games": {{"rating"}}})
+			defer db.shut(t)
+
+			db.must(t, "set", "/games/g1", map[string]any{"rating": tc.best})
+			db.must(t, "set", "/games/g2", map[string]any{"rating": tc.oldWorst})
+
+			out := newOutbox()
+			w := db.mustWatch(t, out, 1, "/games", Filter{Sort: "rating", Desc: tc.desc, Limit: 3})
+			out.next(t, fmt.Sprintf(`{"id":1,"rev":1,"result":{"g1":{"rating":%d},"g2":{"rating":%d}}}`, tc.best, tc.oldWorst))
+
+			db.onWriter(func() {
+				if got := len(w.live.inTop); got != 2 {
+					t.Fatalf("len(inTop) = %d, want 2", got)
+				}
+				if got := w.live.worst.name; got != "g2" {
+					t.Fatalf("initial worst = %q, want g2", got)
+				}
+			})
+
+			db.must(t, "set", "/games/g1/rating", tc.worsened)
+			out.next(t, fmt.Sprintf(`{"id":1,"rev":1,"cards":{"g1":{"rating":%d}}}`, tc.worsened))
+
+			db.onWriter(func() {
+				if got := w.live.worst.name; got != "g1" {
+					t.Fatalf("worst after non-full demotion = %q, want g1", got)
+				}
+				if want := w.live.inTop["g1"]; w.live.worst.key != want {
+					t.Fatalf("worst.key = %q, want %q", w.live.worst.key, want)
+				}
+			})
+		})
+	}
+}
+
 func mustPlace(t *testing.T, db *DB, path string) place {
 	t.Helper()
 	p, err := db.place(path)
