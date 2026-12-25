@@ -46,10 +46,9 @@ func (db *DB) connect(l *link) {
 }
 
 func (db *DB) disconnect(l *link) {
-	s := db.sessions[l.session]
 	time.AfterFunc(grace, func() {
 		db.requests <- request{do: func() error {
-			if s.link == l {
+			if cur := db.sessions[l.session]; cur != nil && cur.link == l {
 				db.endSession(l.session)
 			}
 			return nil
@@ -103,8 +102,10 @@ func (db *DB) release(cardPath, field, session string) {
 // The session that asked for it (l, if it has one) won't try to restore them, so it can forget them.
 func (db *DB) disown(l *link, p place) {
 	if l != nil {
+		base := p.path()
+		prefix := base + "/"
 		maps.DeleteFunc(db.sessions[l.session].set, func(path string, _ place) bool {
-			return strings.HasPrefix(path+"/", p.path()+"/")
+			return path == base || strings.HasPrefix(path, prefix)
 		})
 	}
 	db.releaseBelow(p)
@@ -119,14 +120,18 @@ func (db *DB) releaseBelow(p place) {
 		}
 		return
 	}
-	at := edit{p.field: ""}
-	for field, sessions := range db.owners[p.cardPath()] {
-		if at.covers(field) {
+	cardPath := p.cardPath()
+	for field, sessions := range db.owners[cardPath] {
+		if coversField(p.field, field) {
 			for session := range sessions {
-				db.release(p.cardPath(), field, session)
+				db.release(cardPath, field, session)
 			}
 		}
 	}
+}
+
+func coversField(root, field string) bool {
+	return root == "" || field == root || strings.HasPrefix(field, root+"/")
 }
 
 // owned reports whether a session owns the field or something above it. "" stands for any session.
@@ -147,10 +152,9 @@ func (db *DB) restore(l *link, p place, e edit) error {
 	if _, ok := set[p.path()]; ok {
 		return nil
 	}
-	at := edit{p.field: ""}
 	others := edit{}
 	for field, v := range db.load(p).new {
-		if !at.covers(field) && !strings.HasPrefix(p.field, field+"/") {
+		if !coversField(p.field, field) && !strings.HasPrefix(p.field, field+"/") {
 			continue
 		}
 		if !db.owned(p, field, "") {
@@ -173,10 +177,11 @@ func (db *DB) restore(l *link, p place, e edit) error {
 func (db *DB) endSession(name string) {
 	gone := map[place]edit{} // by card
 	for _, p := range db.sessions[name].set {
-		if !db.owners[p.cardPath()][p.field][name] {
+		cardPath := p.cardPath()
+		if !db.owners[cardPath][p.field][name] {
 			continue
 		}
-		db.release(p.cardPath(), p.field, name)
+		db.release(cardPath, p.field, name)
 		c := place{p.folder, p.dir, p.card, ""}
 		if gone[c] == nil {
 			gone[c] = edit{}
@@ -185,10 +190,19 @@ func (db *DB) endSession(name string) {
 	}
 	for p, e := range gone {
 		ch := db.load(p)
-		ch.new = maps.Clone(ch.new)
-		maps.DeleteFunc(ch.new, func(field, _ string) bool {
-			return e.covers(field) && !db.owned(p, field, "")
-		})
+		orig := ch.new
+		var next card
+		for field := range orig {
+			if e.covers(field) && !db.owned(p, field, "") {
+				if next == nil {
+					next = maps.Clone(orig)
+				}
+				delete(next, field)
+			}
+		}
+		if next != nil {
+			ch.new = next
+		}
 	}
 	delete(db.sessions, name)
 }
