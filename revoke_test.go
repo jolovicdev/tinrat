@@ -1,12 +1,23 @@
 package main
 
 import (
+	"context"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 )
+
+// closed waits until the server hangs up.
+func (c testConn) closed() {
+	c.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, got, err := c.ws.Read(ctx); err == nil || ctx.Err() != nil {
+		c.Fatalf("got %s, %v", got, err)
+	}
+}
 
 func TestRevoke(t *testing.T) {
 	dir := t.TempDir()
@@ -58,12 +69,23 @@ func TestRevoke(t *testing.T) {
 	leo.want(`{"id":1,` + expired)
 	leo.send(new)
 	leo.want(`{"id":1,"ok":true,"rev":3,"user":"leo"}`)
+	leo.send(`{"id":2,"do":"watch","path":"/users"}`)
+	leo.want(`{"id":2,"rev":3,"result":{}}`)
+	// An earlier time brings nothing back, and a token that goes on keeps its watches.
+	if code := post("leo", now.Add(time.Second).Format(time.RFC3339), ""); code != 200 {
+		t.Fatalf("got %d", code)
+	}
+	idle.send(old)
+	idle.want(`{"id":1,` + expired)
+	db.revoke("leo", now.Add(time.Minute+time.Millisecond))
 	leo.send(`{"id":3,"do":"get","path":"/users/leo"}`)
-	leo.want(`{"id":3,"rev":3,"value":null}`)
+	leo.want(`{"id":3,"rev":4,"value":null}`)
 	db.must(t, "set", "/users/leo/age", 1)
-	kim.want(`{"id":2,"rev":4,"cards":{"leo":{"age":1}}}`)
+	kim.want(`{"id":2,"rev":5,"cards":{"leo":{"age":1}}}`)
+	leo.want(`{"id":2,"rev":5,"cards":{"leo":{"age":1}}}`)
+	idle.closed()
 
-	for _, c := range []testConn{leo, kim, idle} {
+	for _, c := range []testConn{leo, kim} {
 		c.ws.CloseNow()
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {

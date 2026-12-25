@@ -58,17 +58,22 @@ func (db *DB) revoke(user string, until time.Time) {
 	saved := make(chan struct{})
 	db.requests <- request{
 		do: func() error {
+			db.logins.mu.Lock()
+			defer db.logins.mu.Unlock()
+			if !until.After(db.logins.revoked[user]) {
+				return nil // or tokens that ended would work again
+			}
+			db.logins.revoked[user] = until
+			for c := range db.logins.conns[user] {
+				if db.logins.ended(c.token) {
+					c.expiry.Reset(0)
+				}
+			}
 			return db.batch.Set([]byte(revokedKey+user), []byte(until.Format(time.RFC3339Nano)), nil)
 		},
 		done: func(uint64, error) { close(saved) },
 	}
 	<-saved
-	db.logins.mu.Lock()
-	defer db.logins.mu.Unlock()
-	db.logins.revoked[user] = until
-	for c := range db.logins.conns[user] {
-		c.expiry.Reset(0)
-	}
 }
 
 // loadRevoked also deletes what is out of date.

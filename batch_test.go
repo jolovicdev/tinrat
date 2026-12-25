@@ -264,15 +264,31 @@ func TestTransfers(t *testing.T) {
 	}
 }
 
-// TestHugeBatch sends as many saves as fit in a message, before it even says hello.
+// TestExpectOneField makes sure that the writer doesn't read whole cards for it.
+func TestExpectOneField(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	db.fill(t, 1)
+	db.must(t, "set", "/private/0/n", 1)
+	db.onWriter(func() { clear(db.cards); db.cached = 0 })
+	c := member(t, db, "s")
+	c.send(`{"id":2,"do":"batch","saves":[{"do":"set","path":"/users/leo/age","value":1}],"expect":{"/private/0/n":1,"/private/0/m":null}}`)
+	c.want(`{"id":2,"ok":true,"rev":5,"released":["/users/leo/age"]}`)
+	db.onWriter(func() {
+		if db.cached > 1000 {
+			t.Errorf("read %d bytes", db.cached)
+		}
+	})
+}
+
+// TestHugeBatch sends as many saves as fit in a message.
 func TestHugeBatch(t *testing.T) {
 	db := openTest(t, t.TempDir(), testSchema)
-	c := dial(t, db)
+	c := member(t, db, "s")
 	text := `{"id":1,"do":"batch","saves":[0` + strings.Repeat(",0", 1_000_000) + `]}`
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	c.send(text)
-	c.want(`{"id":1,"error":"say hello first"}`)
+	c.want(`{"id":1,"error":"a batch can't have more than 100 saves and expected values"}`)
 	runtime.ReadMemStats(&after)
 	if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 300 {
 		t.Errorf("used %d MB to read a message of %d MB", mb, len(text)>>20)

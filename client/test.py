@@ -217,7 +217,7 @@ async def main():
             await brief.set("/private/b/online", True, while_connected=True)
             await brief.delete("/private/b")
             await fails(brief.set("/private/a/online", object()), TypeError)
-            await fails(brief.set("/private/a/online", "x" * 3_000_000), ValueError)
+            await refused(brief.set("/private/a/online", "x" * 3_000_000), "message-too-big")
             await fails(anext(brief.watch("/users", where=[["age", "<", float("inf")]])), ValueError)
             await brief.set("/private/d", dict(text="ж" * 500_000))
             await brief.delete("/private/d")
@@ -333,7 +333,7 @@ async def main():
         async with tinrat.Tinrat(url, changing_token) as changing:
             await changing.set("/private/one/online", True, while_connected=True)
             await switched.wait()
-            await refused(changing.set("/private/late", dict(n=1)), "maybe-saved")
+            await refused(changing.set("/private/late", dict(n=1)), "user-changed")
             await changing.set("/private/two", dict(n=2))
             assert await changing.get("/private/late") is None
 
@@ -397,10 +397,10 @@ def watch_updates():
     for bad in ("x" * (limit - 12), "ж" * 1_050_000, "😀" * (emoji_fit + 1), "😀" * (limit // 4)):
         try:
             tinrat._encode(value=bad)
-        except ValueError:
+        except tinrat.Error:
             pass
         else:
-            raise AssertionError("expected ValueError for oversized message")
+            raise AssertionError("expected an error for oversized message")
     try:
         tinrat._encode(value="\ud800")
     except UnicodeEncodeError:
@@ -446,6 +446,7 @@ async def lost_replies():
 
             before = batch("/b/before")
             lost = [
+                asyncio.create_task(db.set("/c/1/other", 0)),  # only the next one is in its way
                 asyncio.create_task(db.set("/c/1", dict(state="checking", other=1))),
                 asyncio.create_task(db.set("/c/1/state", "ready")),
                 asyncio.create_task(
@@ -456,7 +457,7 @@ async def lost_replies():
             after = batch("/a/3/y", {})
             resent = batch("/b/resent")
             denied = batch("/b/refused", {"/b/refused": None})
-            for _ in range(8):
+            for _ in range(9):
                 message = await heard(first)
             await first.send(json.dumps(dict(id=message["id"], error="token expired")))
             second = await sockets.get()
@@ -472,8 +473,27 @@ async def lost_replies():
             await refused(denied, "maybe-saved")
             texts = [path(await heard(third)) for _ in range(4)]
             assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent"], texts
+
+            # The caller gave up on the batch, but it may be there, so the older save would undo a part of it.
+            older = asyncio.create_task(db.set("/d/1/state", "queued"))
+            expect = {"/d/1/state": None}
+            batches = [batch("/d/1", expect), batch("/d/2", expect)]
+            for _ in range(3):
+                await heard(third)
+            batches[0].cancel()
+            expect.clear()
+            third.transport.abort()
+            fourth = await sockets.get()
+            await refused(older, "maybe-saved")
+            await refused(batches[1], "maybe-saved")
+            texts = [path(await heard(fourth)) for _ in range(4)]
+            assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent"], texts
+
+            closing = asyncio.create_task(db.set("/e/1", 1))
+            await heard(fourth)
             for task in (before, after, resent, later):
                 task.cancel()
+        await refused(closing, "maybe-saved")
 
 
 async def dead_lines():

@@ -77,7 +77,7 @@ class Tinrat:
         expect maps paths to the values they must still have, or None for nothing. If one doesn't,
         nothing is saved, the error's code is "unexpected" and its path says which."""
         saves = [dict(save) for save in saves]  # the caller may change theirs before the reply is in
-        return (await self._ask(dict(do="batch", saves=saves, expect=expect)))["rev"]
+        return (await self._ask(dict(do="batch", saves=saves, expect=dict(expect or {}))))["rev"]
 
     async def watch(self, path, **query):
         """Yields the full result now and after changes: a dict of cards for a folder,
@@ -147,7 +147,7 @@ class Tinrat:
     def _fail_asked(self, reason):
         for asked in self._asked.values():
             if not asked.reply.done():
-                asked.reply.set_exception(reason)
+                asked.reply.set_exception(_maybe_saved() if asked.sent and asked.message["do"] != "get" else reason)
         self._asked.clear()
 
     async def _run(self):
@@ -216,16 +216,16 @@ class Tinrat:
                 return self._close(_failure(reply))
             # What one user asked for must not be done in the name of another.
             if self._user not in (None, reply["user"]):
-                self._fail_asked(Error("the user changed before the reply came", "maybe-saved"))
+                self._fail_asked(Error("the user changed", "user-changed"))
                 self._owned.clear()
             self._user = reply["user"]
             self._tries = 0
             self._out = asyncio.Queue()
             self._alive = False
             self._probe()
+            self._give_up()
             # Forget what the caller gave up on.
             self._asked = {id: asked for id, asked in self._asked.items() if not asked.reply.done()}
-            self._give_up()
             # Unanswered saves go last, because they are newer.
             for text in self._owned.values():
                 self._send(text)
@@ -264,11 +264,12 @@ class Tinrat:
         lost = []
         for id, asked in reversed(list(self._asked.items())):
             message = asked.message
-            if not asked.sent or message["do"] == "get":
+            if message["do"] == "get":
                 continue
             saves = message.get("saves", [message])
             paths = [str(save.get("path")) for save in saves]
-            if not message.get("expect") and not any(
+            is_lost = asked.sent and (message.get("expect") or asked.reply.done())  # done means cancelled here
+            if not is_lost and not any(
                 _inside(path, other) or _inside(other, path) for path in paths for other in lost
             ):
                 continue
@@ -277,9 +278,8 @@ class Tinrat:
                 if save.get("do") == "delete":
                     self._release(path)
             del self._asked[id]
-            asked.reply.set_exception(
-                Error("the connection was lost before the reply, so this may have been saved", "maybe-saved")
-            )
+            if not asked.reply.done():
+                asked.reply.set_exception(_maybe_saved())
 
     def _restart(self, watch):
         watch.waiting = True
@@ -367,6 +367,10 @@ def _failure(message):
     return Error(message["error"], message.get("code"), message.get("path"))
 
 
+def _maybe_saved():
+    return Error("no reply came, so this may have been saved", "maybe-saved")
+
+
 def _inside(path, outer):
     return (path + "/").startswith(outer + "/")
 
@@ -375,7 +379,7 @@ def _encode(**message):
     text = json.dumps(message, allow_nan=False, ensure_ascii=False)
     # The server hangs up on a longer message, and then it would be sent again forever.
     if len(text) > 2**21 or (not text.isascii() and len(text.encode()) > 2**21):
-        raise ValueError("message is over 2 MB")
+        raise Error("message is over 2 MB", "message-too-big")
     return text
 
 

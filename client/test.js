@@ -159,7 +159,7 @@ await brief.update('/private/a', { online: 'away' })
 await brief.set('/private/b/online', true, { whileConnected: true })
 await brief.delete('/private/b')
 await assert.rejects(brief.set('/private/a/online', 1n), TypeError)
-await assert.rejects(brief.set('/private/a/online', 'x'.repeat(3e6)), /over 2 MB/)
+await assert.rejects(brief.set('/private/a/online', 'x'.repeat(3e6)), { code: 'message-too-big' })
 await sleep(600)
 await brief.delete('/private/b')
 assert.deepEqual(asObject(await brief.get('/private')), { a: { online: 'away' } })
@@ -226,7 +226,7 @@ assert.deepEqual([...(await answer).keys()], ['m3', 'm2'])
 let tokens = 0
 let unanswered
 const changing = new Tinrat(url, () => {
-  if (++tokens === 3) unanswered = assert.rejects(changing.set('/private/late', { n: 1 }), /user changed/)
+  if (++tokens === 3) unanswered = assert.rejects(changing.set('/private/late', { n: 1 }), { code: 'user-changed' })
   return token(['/'], ['/'], 1500, tokens === 1 ? 'one' : 'two')
 })
 await changing.set('/private/one/online', true, { whileConnected: true })
@@ -249,8 +249,8 @@ const unknown = new Promise(resolve => stranger.watch('/users', {}, (_, error) =
 await assert.rejects(stranger.get('/users/a'), /bad token/)
 assert.equal((await unknown).code, 'bad-token')
 
-await assert.rejects(other.set('/private/e/online', 'ж'.repeat(1_050_000)), /over 2 MB/)
-await assert.rejects(other.set('/private/e/online', '😀'.repeat(1_050_000)), /over 2 MB/)
+await assert.rejects(other.set('/private/e/online', 'ж'.repeat(1_050_000)), { code: 'message-too-big' })
+await assert.rejects(other.set('/private/e/online', '😀'.repeat(1_050_000)), { code: 'message-too-big' })
 await assert.rejects(other.set('/private/e/online', '€'.repeat(699_000)), /card is over/)
 await assert.rejects(other.set('/private/e/online', '€'.repeat(698_000)), { code: 'card-too-big' })
 
@@ -320,6 +320,7 @@ try {
   await released
   batchClient.set('/b/before', 1).catch(() => {})
   const failed = [
+    batchClient.set('/c/1/other', 0), // only the next one is in its way
     batchClient.set('/c/1', { state: 'checking', other: 1 }),
     batchClient.set('/c/1/state', 'ready'),
     batchClient.batch([...write('/a/2', 'delete'), ...write('/c/1/state')], { '/a/2/x': undefined }),
@@ -337,6 +338,22 @@ try {
   sockets.at(-1).onclose()
   await Promise.all([assert.rejects(refused, { code: 'maybe-saved' }), connected(3)])
   assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent'])
+
+  // The server refused the first save, but the second came after a new token and may be there.
+  const overtaken = [
+    batchClient.set('/d/1/state', 'queued'),
+    batchClient.batch(write('/d/1/state'), { '/d/1/state': null }),
+  ].map(save => assert.rejects(save, { code: 'maybe-saved' }))
+  sockets.at(-1).receive({ id: texts.at(-2).id, error: 'token expired' })
+  await connected(4)
+  await Promise.all(overtaken)
+  assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent'])
+  const closing = [
+    assert.rejects(batchClient.set('/e/1', 1), { code: 'maybe-saved' }),
+    assert.rejects(batchClient.get('/e/1'), { code: 'closed' }),
+  ]
+  batchClient.close()
+  await Promise.all(closing)
 } finally {
   staleClient?.close()
   batchClient?.close()

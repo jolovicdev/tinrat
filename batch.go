@@ -49,6 +49,9 @@ func (c *conn) batch(a ask) error {
 		if one.WhileConnected || one.Expect != nil {
 			return errors.New("a save in a batch can't have whileConnected or expect")
 		}
+		if verbose {
+			say(c.token.User, "batch", one.Do, " ", one.Path)
+		}
 		p, err := c.db.place(one.Path)
 		if err != nil {
 			return err
@@ -111,6 +114,22 @@ func (c *conn) batch(a ask) error {
 // found reports whether a stored value is the wanted one. Clients read -0 as 0, so they can't ask for it.
 func found(stored, want string) bool { return stored == want || stored == "-0" && want == "0" }
 
+// peek returns what is at a place. The writer shouldn't read a whole card for one field of it.
+func (db *DB) peek(p place) card {
+	path := p.cardPath()
+	if p.field == "" {
+		return db.load(p).new
+	}
+	if db.changes[path] != nil || db.cards[path] != nil {
+		return db.load(p).new.part(p.field)
+	}
+	c, err := query{place: p, group: "d" + path + "/" + p.field + "/"}.readOne(db.pebble)
+	if err != nil {
+		die(err)
+	}
+	return c
+}
+
 // saveAll makes every save or none. No path is inside another one, so the holds can wait until all saves fit.
 // The sessions remember those: a client that lost the reply would ask to restore them.
 func (db *DB) saveAll(saves []save, expect []expected) (err error) {
@@ -123,11 +142,7 @@ func (db *DB) saveAll(saves []save, expect []expected) (err error) {
 		}
 	}()
 	for _, x := range expect {
-		c := db.load(x.place).new
-		if x.field != "" {
-			c = c.part(x.field)
-		}
-		if !maps.EqualFunc(c, x.fields, found) {
+		if !maps.EqualFunc(db.peek(x.place), x.fields, found) {
 			return coded{"unexpected", x.path() + " is not as expected", x.path()}
 		}
 	}

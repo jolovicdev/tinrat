@@ -82,7 +82,7 @@ async with Tinrat("wss://db.example.com", get_token) as db:
         print(cards)
 ```
 
-Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. If the new token is for another user, whatever had no reply yet fails instead, though it may have been saved, and held fields aren't put back. Watches go on as the new user. Reads don't wait for saves, so `await` a save before you read it back.
+Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. If the new token is for another user, whatever had no reply yet fails instead, and held fields aren't put back. Watches go on as the new user. Reads don't wait for saves, so `await` a save before you read it back.
 
 ## Batches
 
@@ -131,13 +131,15 @@ Errors have a `code` if your app may want to react to them. The code won't chang
 | Code | |
 | --- | --- |
 | `unexpected` | A batch found another value at the error's `path`. |
-| `maybe-saved` | The reply got lost, and the client can't send the save again. |
+| `maybe-saved` | No reply came, and the client can't send the save again. If you closed the client, or its user changed, it can still be saved a moment later. |
 | `result-too-big` | Read less at a time, with a `limit` or a range. |
 | `card-too-big` | |
 | `index-not-ready` | The index is still being built, so try again later. |
 | `not-allowed` | The token doesn't cover the path. |
 | `bad-token`, `token-expired` | The clients renew tokens by themselves, but end if the server refuses one as bad. |
 | `too-many` | The client has too many watches or held fields. |
+| `message-too-big` | It is over 2 MB, so the client didn't send it. |
+| `user-changed` | The new token was for another user, so the client didn't send this. |
 | `closed` | You closed the client. |
 
 Any other error is a mistake in the request and has no code.
@@ -187,11 +189,11 @@ A token works until it expires, so keep that short. To end a user's tokens at on
 curl localhost:7071/revoke -d user=leo -d until=2030-01-31T12:15:00Z
 ```
 
-If your tokens last 15 minutes, that is 15 minutes from now. The user's clients then ask your app for a new token, as if theirs had expired. A token that expires later than `until` works, so change what your app hands out first. This is on disk before you get an answer, so it also holds after a restart.
+If your tokens last 15 minutes, that is 15 minutes from now. The user's clients then ask your app for a new token, as if theirs had expired. A token that expires later than `until` works, so change what your app hands out first. For each user the latest `until` counts, and you can't take it back. It is on disk before you get an answer, so it also holds after a restart.
 
 ## Protocol
 
-Every message is JSON. Those over 16 KB are compressed if the client supports `permessage-deflate`, as browsers, Node and Python do. The client picks an `id` and each reply carries it. The first message must be `hello`.
+Every message is JSON. Those between 16 KB and 4 MB are compressed if the client supports `permessage-deflate`, as browsers, Node and Python do. The client picks an `id` and each reply carries it. The first message must be `hello`.
 
 ```
 {"id":1,"do":"hello","token":"…","session":"f3a9…"}          {"id":1,"ok":true,"rev":1041,"user":"leo","expiresIn":900000}
@@ -213,7 +215,7 @@ Every message is JSON. Those over 16 KB are compressed if the client supports `p
 - A path to a folder answers with `result`, then `cards` and `gone`. A path to one card or field answers with `value`, which is `null` if there is nothing.
 - `{"id":6,"again":true}` means the watch has ended and the client should start it again with the same `id`. It happens after a folder is deleted, or when a client falls more than 10,000 cards or 16 MB behind.
 - With a `limit` up to 1,000, only the top results are sent initially and after changes. With a higher one, the first result is cut off but later changes are not. The client keeps the list short, and starts the watch again when a card drops out of a full list.
-- `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`.
+- `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`. Without one the connection closes 10 seconds later.
 - `{"id":2,"error":"…","code":"card-too-big"}` says what went wrong. Not every error has a code.
 - The reply to a `set` has `"card":true` if it replaced a whole card. Fields that belong to a session stayed then.
 - The reply to a `batch` lists as `released` the paths where it ended every session's hold: those of each `delete`, and of each `set` of a field. If something isn't as expected, the error has the `code` `unexpected` and the `path`.
@@ -233,7 +235,7 @@ If the disk fails, the server stops instead of serving data that may not be save
 | | |
 | --- | --- |
 | Card | 1 MB, counting 64 bytes extra for every field |
-| One message to the server | 2 MB. A longer one closes the connection. |
+| One message to the server | 2 MB, and 64 KB before the reply to the first `hello`. A longer one closes the connection. |
 | One read | 16 MB |
 | One batch | 100 saves and expected values together |
 | Watches for one client | 1,000 |

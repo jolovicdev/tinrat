@@ -13,14 +13,18 @@ import (
 )
 
 const (
-	helloTime   = 10 * time.Second
+	maxHello    = 64 << 10
 	timePerByte = 20 * time.Microsecond // 50 KB a second, the slowest line that works
 	maxSession  = 128
 	maxHolds    = 1000 // for one session
 	minCompress = 16 << 10
+	maxCompress = 4 << 20 // some versions of Node hang up on a message that unpacks to more
 )
 
-var pingEvery = 20 * time.Second
+var (
+	pingEvery = 20 * time.Second
+	helloTime = 10 * time.Second // to send a token, also after one has expired
+)
 
 var errExpired = coded{code: "token-expired", text: "token expired"}
 
@@ -46,9 +50,11 @@ type server struct {
 type conn struct {
 	*server
 	out     *outbox
+	ws      *websocket.Conn
 	token   Token
 	expiry  *time.Timer
 	joined  time.Time
+	expired bool // and the watches have ended
 	session string
 	link    *link // nil without a session
 	watches map[int64]*watch
@@ -71,11 +77,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.CloseNow()
-	ws.SetReadLimit(2 * maxCard)
+	ws.SetReadLimit(maxHello) // a compressed message costs its sender next to nothing
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	c := &conn{server: s, out: newOutbox(), expiry: time.NewTimer(helloTime), opened: time.Now(), watches: map[int64]*watch{}}
+	c := &conn{server: s, out: newOutbox(), ws: ws, expiry: time.NewTimer(helloTime), opened: time.Now(), watches: map[int64]*watch{}}
 	go c.send(ctx, ws)
 	go c.ping(ctx, ws)
 	// Reading a little ahead lets pongs through while a big result is on its way out.
@@ -134,9 +140,11 @@ func (c *conn) serve(asks <-chan []byte) {
 				say(c.token.User, a.Do, a.Path)
 			}
 		case <-c.expiry.C:
-			if c.joined.IsZero() {
+			if c.joined.IsZero() || c.expired {
 				return
 			}
+			c.expired = true
+			c.expiry.Reset(helloTime)
 			for id, w := range c.watches {
 				w.end(failure(id, errExpired))
 				c.unwatch(id)
@@ -174,11 +182,29 @@ func (c *conn) send(ctx context.Context, ws *websocket.Conn) {
 				panic(err)
 			}
 			c.extendPatience(len(text))
-			if ws.Write(ctx, websocket.MessageText, text) != nil {
+			if write(ctx, ws, text) != nil {
 				return
 			}
 		}
 	}
+}
+
+func write(ctx context.Context, ws *websocket.Conn, text []byte) error {
+	if len(text) < maxCompress {
+		return ws.Write(ctx, websocket.MessageText, text)
+	}
+	w, err := ws.Writer(ctx, websocket.MessageText)
+	if err != nil {
+		return err
+	}
+	// The size of the first piece decides whether the message is compressed.
+	if _, err := w.Write(text[:1]); err != nil {
+		return err
+	}
+	if _, err := w.Write(text[1:]); err != nil {
+		return err
+	}
+	return w.Close()
 }
 
 // ping drops a client that doesn't answer a ping within two intervals. It holds off while a big
@@ -380,7 +406,9 @@ func (c *conn) hello(a ask) error {
 		c.link, c.session = newLink(t.User, a.Session), a.Session
 		r.do = func() error { c.db.connect(c.link); return nil }
 	}
+	c.expired = false
 	if c.joined.IsZero() {
+		c.ws.SetReadLimit(2 * maxCard)
 		c.joined = time.Now()
 		say(t.User, "join")
 	}

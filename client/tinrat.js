@@ -85,7 +85,7 @@ export class Tinrat {
   }
 
   #rejectAsked(reason) {
-    for (const { reject } of this.#asked.values()) reject(reason)
+    for (const { sent, do: what, reject } of this.#asked.values()) reject(sent && what !== 'get' ? maybeSaved() : reason)
     this.#asked.clear()
   }
 
@@ -226,7 +226,7 @@ export class Tinrat {
   #resume(user) {
     // What one user asked for must not be done in the name of another.
     if (this.#user !== undefined && this.#user !== user) {
-      this.#rejectAsked(failure('the user changed before the reply came', { code: 'maybe-saved' }))
+      this.#rejectAsked(failure('the user changed', { code: 'user-changed' }))
       this.#owned.clear()
     }
     this.#user = user
@@ -250,13 +250,13 @@ export class Tinrat {
   #giveUp() {
     const lost = []
     for (const [id, asked] of [...this.#asked].reverse()) {
-      if (!asked.sent || asked.do === 'get') continue
+      if (asked.do === 'get') continue
       const saves = asked.saves ?? [asked]
-      if (!asked.expect && !saves.some(({ path }) => lost.some(other => inside(path, other) || inside(other, path)))) continue
+      if (!(asked.sent && asked.expect) && !saves.some(({ path }) => lost.some(other => inside(path, other) || inside(other, path)))) continue
       lost.push(...saves.map(({ path }) => path))
       for (const { do: what, path } of saves) if (what === 'delete') this.#release(path)
       this.#asked.delete(id)
-      asked.reject(failure('the connection was lost before the reply, so this may have been saved', { code: 'maybe-saved' }))
+      asked.reject(maybeSaved())
     }
   }
 
@@ -302,13 +302,15 @@ export class Tinrat {
 // The code tells what went wrong, because the text may change.
 const failure = (text, { code, path }) => Object.assign(new Error(text), { code, path })
 
+const maybeSaved = () => failure('no reply came, so this may have been saved', { code: 'maybe-saved' })
+
 const inside = (path, outer) => (path + '/').startsWith(outer + '/')
 
 function encode(message) {
   const text = JSON.stringify(message)
   // The server hangs up on a longer message, and then it would be sent again forever.
   if (text.length > 2 ** 21 || text.length * 3 > 2 ** 21 && new Blob([text]).size > 2 ** 21) {
-    throw new Error('message is over 2 MB')
+    throw failure('message is over 2 MB', { code: 'message-too-big' })
   }
   return text
 }

@@ -22,7 +22,7 @@ import (
 
 const testSecret = "test secret"
 
-func init() { pingEvery, grace = 3*time.Second, 100*time.Millisecond }
+func init() { pingEvery, grace, helloTime = 3*time.Second, 100*time.Millisecond, 2*time.Second }
 
 func signed(t Token) string {
 	text, _ := json.Marshal(t)
@@ -429,6 +429,14 @@ func TestCompression(t *testing.T) {
 		t.Errorf("%d bytes on the line", n)
 	}
 
+	// Longer ones aren't compressed.
+	db.fill(t, 5)
+	received.Store(0)
+	c.send(`{"id":2,"do":"get","path":"/private"}`)
+	if _, _, err := ws.Read(context.Background()); err != nil || received.Load() < 5_000_000 {
+		t.Errorf("%d bytes on the line, %v", received.Load(), err)
+	}
+
 	// The limit for a message counts what it unpacks to.
 	c.send(`{"id":3,"do":"` + strings.Repeat("x", 3<<20) + `"}`)
 	if _, got, err := ws.Read(context.Background()); err == nil {
@@ -445,4 +453,25 @@ func (c countingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.received.Add(int64(n))
 	return n, err
+}
+
+func TestBigMessageBeforeHello(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	c := dial(t, db)
+	c.send(`{"id":1,"do":"` + strings.Repeat("x", maxHello) + `"}`)
+	if _, got, err := c.ws.Read(context.Background()); err == nil {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestExpiredConnectionCloses(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	c := dial(t, db)
+	c.send(`{"id":1,"do":"hello","token":"` + signed(Token{User: "leo", Expires: time.Now().Add(200 * time.Millisecond)}) + `"}`)
+	c.want(`{"id":1,"ok":true,"rev":2,"user":"leo"}`)
+	start := time.Now()
+	c.closed()
+	if took := time.Since(start); took < helloTime {
+		t.Errorf("closed after %v", took)
+	}
 }
