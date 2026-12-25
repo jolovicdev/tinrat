@@ -50,9 +50,9 @@ const getToken = () => fetch('/token').then(r => r.ok ? r.text() : Promise.rejec
 
 const db = new Tinrat('wss://db.example.com', getToken)
 
-await db.set('/users/leo', { city: 'Paris', age: 25 })
+await db.set('/users/leo', { city: 'Paris', age: 25, phone: '555-0100' })
 await db.update('/users/leo', { age: 26 })       // other fields stay
-await db.delete('/users/leo/age')
+await db.delete('/users/leo/phone')
 await db.get('/users/leo/city')                  // 'Paris'
 
 const stop = db.watch('/users', { where: [['city', '==', 'Paris']], sort: 'age', limit: 10 }, (cards, error) => {
