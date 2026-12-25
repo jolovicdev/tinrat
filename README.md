@@ -36,10 +36,14 @@ TINRAT_SECRET=change-me TINRAT_ADMIN_PASSWORD=choose-one tinrat -admin localhost
 
 Open http://localhost:7071 and log in with that password. Without `TINRAT_ADMIN_PASSWORD` there is no dashboard. It is part of the program, so there is nothing else to install.
 
+![The Live page: every query is a tunnel, its watchers are pairs of eyes, and rats bring them the updates](docs/live.png)
+
 - **Live** shows which queries clients share, how many watch each one, and when updates go out.
 - **Data** opens folders and cards, filters by the indexes you have, and follows changes. It only reads.
 - **Performance** has the last five minutes of saves, reads, how long they took, and the line for the writer.
 - **Server** has the schema, how far new indexes are, and the backups, with a button to make one now.
+
+![The Data page: a folder filtered by an index, with one card open beside it](docs/data.png)
 
 Whoever has the password can read everything, so reach it from elsewhere through an SSH tunnel or a proxy with TLS.
 
