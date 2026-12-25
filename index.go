@@ -35,7 +35,7 @@ func (x *index) key(dir, name string, c card) (key string, start, stop int) {
 		if len(text) > maxIndexed {
 			return "", 0, 0
 		}
-		v, ok := encode(decode(text))
+		v, ok := encodeJSON(text)
 		if !ok {
 			return "", 0, 0
 		}

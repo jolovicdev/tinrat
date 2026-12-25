@@ -190,11 +190,3 @@ func (e edit) covers(field string) bool {
 func parent(field string) string {
 	return field[:max(0, strings.LastIndexByte(field, '/'))]
 }
-
-func decode(text string) any {
-	var v any
-	if text != "" {
-		json.Unmarshal([]byte(text), &v)
-	}
-	return v
-}
