@@ -56,6 +56,8 @@ export class Tinrat {
 
   // Calls back with the full result now and after every change: a Map of cards for a folder,
   // the value itself for a card or field. If the watch fails, it calls back with (undefined, error).
+  // For a folder there is a third argument, a Map of the cards that are new or different since the last call,
+  // with null for those that are gone. It is right after a reconnect too.
   watch(path, query, callback) {
     if (this.#closed) throw this.#closed
     const id = ++this.#lastID
@@ -264,7 +266,7 @@ export class Tinrat {
   }
 
   #update(watch, message) {
-    const { query, callback } = watch
+    const { query, callback, cards: before } = watch
     if (message.error) {
       this.#watches.delete(message.id)
       return callback(undefined, failure(message.error, message))
@@ -292,7 +294,8 @@ export class Tinrat {
       }
       watch.cards = next.slice(0, limit)
     }
-    callback(new Map(structuredClone(watch.cards))) // the next result builds on ours
+    const result = new Map(structuredClone(watch.cards)) // the next result builds on ours
+    callback(result, undefined, changes(new Map(before), watch.cards, result))
   }
 }
 
@@ -308,6 +311,19 @@ function encode(message) {
     throw new Error('message is over 2 MB')
   }
   return text
+}
+
+// changes takes the cards from result, so that the app can do with them what it likes.
+function changes(before, after, result) {
+  const changed = new Map()
+  for (const [name, card] of after) {
+    const old = before.get(name)
+    before.delete(name)
+    // After a reconnect every card is a new object. The server always writes equal cards the same way.
+    if (old !== card && JSON.stringify(old) !== JSON.stringify(card)) changed.set(name, result.get(name))
+  }
+  for (const name of before.keys()) changed.set(name, null)
+  return changed
 }
 
 const sorted = (cards, query) => [...cards].sort(order(query))

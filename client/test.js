@@ -30,6 +30,8 @@ const queries = [
   ['/users/a/address/zip'],
 ]
 
+const asObject = cards => Object.fromEntries([...cards].sort())
+
 const saver = new Tinrat(url, async () => token())
 const other = new Tinrat(url, () => token())
 const online = new Tinrat(url, () => token())
@@ -37,7 +39,15 @@ await online.set('/private/leo/online', true, { whileConnected: true })
 
 const seen = queries.map(([path, query], i) => {
   const watch = { path, query }
-  watch.stop = (i % 2 ? saver : other).watch(path, query, (result, error) => Object.assign(watch, { result, error }))
+  const copy = new Map() // follows the changes alone
+  watch.stop = (i % 2 ? saver : other).watch(path, query, (result, error, changes) => {
+    for (const [name, card] of changes ?? []) {
+      assert.notDeepEqual(card, copy.get(name) ?? null, 'nothing changed')
+      card ? copy.set(name, structuredClone(card)) : copy.delete(name)
+    }
+    if (changes) assert.deepEqual(asObject(copy), asObject(result))
+    Object.assign(watch, { result, error })
+  })
   return watch
 })
 
@@ -117,7 +127,6 @@ assert.equal((await other.get('/messages/count')).size, counted)
 assert(lost.saved + lost.not > 0)
 await other.delete('/private/count')
 
-const asObject = cards => Object.fromEntries([...cards].sort())
 // Reconnecting restarts every watch, which hides mistakes in the updates. Go on without it for a while.
 for (let i = 0; i < 200; i++) {
   await save(1)
@@ -191,16 +200,20 @@ steady.close()
 // What the app does with its cards or its query is no business of the client.
 const query = { where: [['age', '<', 0]], limit: 2 }
 let newest
-const messy = other.watch('/users', query, cards => {
+let last
+const messy = other.watch('/users', query, (cards, _, changes) => {
   newest = [...cards.keys()]
-  for (const card of cards.values()) card.age = new Date()
+  last = asObject(structuredClone(changes))
+  for (const card of [...cards.values(), ...changes.values()]) if (card) card.age = new Date()
 })
 query.limit = 9
 for (const [name, age] of [['m1', -5], ['m2', -4], ['m3', -3], ['m0', -6]]) await saver.set('/users/' + name, { age })
 await until(() => assert.deepEqual(newest, ['m0', 'm1']))
 await saver.delete('/users/m0')
+await until(() => assert.deepEqual(newest, ['m1', 'm2']))
 await saver.delete('/users/m1')
 await until(() => assert.deepEqual(newest, ['m2', 'm3']))
+assert.deepEqual(last, { m1: null, m3: { age: -3 } })
 messy()
 assert.equal((await other.get('/users', { where: null, sort: 'age', limit: 1 })).size, 1)
 

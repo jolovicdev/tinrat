@@ -59,6 +59,11 @@ const stop = db.watch('/users', { where: [['city', '==', 'Paris']], sort: 'age',
   for (const [name, card] of cards ?? []) console.log(name, card)
 })
 
+// For a folder, changes has only what is new since the last call, also after the connection was lost.
+db.watch('/users', {}, (cards, error, changes) => {
+  for (const [name, card] of changes ?? []) console.log(name, card ?? 'is gone')
+})
+
 db.set('/users/leo/online', true, { whileConnected: true })
 ```
 
