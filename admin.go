@@ -28,16 +28,10 @@ func (db *DB) admin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (db *DB) metrics(ctx context.Context) (string, error) {
-	answer := make(chan string, 1)
-	ask := request{done: func(rev uint64, _ error) {
-		queries, watches := 0, 0
-		for _, group := range db.lives {
-			for _, l := range group {
-				queries++
-				watches += l.watches
-			}
-		}
-		answer <- fmt.Sprintf(`# TYPE tinrat_revision counter
+	var text string
+	err := db.ask(ctx, func(rev uint64) {
+		queries, watches := db.countWatches()
+		text = fmt.Sprintf(`# TYPE tinrat_revision counter
 tinrat_revision %d
 # TYPE tinrat_sessions gauge
 tinrat_sessions %d
@@ -50,16 +44,35 @@ tinrat_cached_bytes %d
 # TYPE tinrat_requests_waiting gauge
 tinrat_requests_waiting %d
 `, rev, len(db.sessions), queries, watches, db.cached, len(db.requests))
-	}}
+	})
+	if err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+// ask runs f on the writer's goroutine and waits for it. After an error, f may still run later.
+func (db *DB) ask(ctx context.Context, f func(rev uint64)) error {
+	asked := make(chan struct{})
 	select {
-	case db.requests <- ask:
+	case db.requests <- request{done: func(rev uint64, _ error) { f(rev); close(asked) }}:
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return ctx.Err()
 	}
 	select {
-	case text := <-answer:
-		return text, nil
+	case <-asked:
+		return nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return ctx.Err()
 	}
+}
+
+func (db *DB) countWatches() (queries, watches int) {
+	for _, group := range db.lives {
+		for _, l := range group {
+			queries++
+			watches += l.watches
+		}
+	}
+	return queries, watches
 }

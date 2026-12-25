@@ -42,13 +42,14 @@ type server struct {
 // conn is one client. Only serve's own goroutine touches what is below out.
 type conn struct {
 	*server
-	out     *outbox
-	token   Token
-	expiry  *time.Timer
-	joined  time.Time
-	session string
-	link    *link // nil without a session
-	watches map[int64]*watch
+	watching atomic.Int32 // how many watches, for the dashboard
+	out      *outbox
+	token    Token
+	expiry   *time.Timer
+	joined   time.Time
+	session  string
+	link     *link // nil without a session
+	watches  map[int64]*watch
 
 	// opened anchors patience to Go's monotonic clock.
 	opened time.Time
@@ -88,6 +89,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	c.serve(asks)
 	if !c.joined.IsZero() {
+		c.db.activity.leave(c)
 		say(c.token.User, "leave", "after ", time.Since(c.joined).Round(time.Second))
 	}
 	c.out.close()
@@ -116,6 +118,8 @@ func (c *conn) serve(asks <-chan []byte) {
 			}
 			if err != nil {
 				c.out.reply(message{ID: a.ID, Error: err.Error()})
+			} else {
+				c.db.activity.note(c.token.User, a.Do, a.Path)
 			}
 			switch {
 			case !verbose:
@@ -233,6 +237,7 @@ func (c *conn) answer(a ask) error {
 				return err
 			}
 			c.watches[a.ID] = w
+			c.watching.Add(1)
 			return nil
 		}
 		cards, rev, err := c.db.get(q)
@@ -252,7 +257,9 @@ func (c *conn) answer(a ask) error {
 
 func (c *conn) save(a ask, p place) error {
 	link := c.link // the writer runs this later, when a hello may have set another one
+	began := time.Now()
 	r := request{from: link, done: func(rev uint64, err error) {
+		c.db.activity.saves.add(time.Since(began))
 		c.out.countSave(-1, -len(a.Value))
 		if err != nil {
 			c.out.reply(message{ID: a.ID, Error: err.Error()})
@@ -353,6 +360,7 @@ func (c *conn) hello(a ask) error {
 	c.token = t
 	if c.joined.IsZero() {
 		c.joined = time.Now()
+		c.db.activity.join(c, t.User)
 		say(t.User, "join")
 	}
 	c.expiry.Reset(time.Until(t.Expires))
@@ -369,6 +377,7 @@ func (c *conn) hello(a ask) error {
 func (c *conn) unwatch(id int64) {
 	if w := c.watches[id]; w != nil {
 		delete(c.watches, id)
+		c.watching.Add(-1)
 		c.db.unwatch(w)
 	}
 }

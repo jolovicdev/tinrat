@@ -17,12 +17,14 @@ type DB struct {
 	folders  []*folder
 	requests chan request
 	reading  chan struct{} // limits how many queries run at once
+	activity activity
 
 	// Everything below belongs to the writer.
 	rev      uint64
 	batch    *pebble.Batch
 	changes  map[string]*change // by card path
 	waiting  []request
+	longest  int             // most requests in line since the last sample
 	cards    map[string]card // recently used, by card path
 	cached   int             // bytes in cards
 	lives    map[string]map[liveKey]*live
@@ -62,6 +64,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 		folders:  folders,
 		requests: make(chan request, maxBatch),
 		reading:  make(chan struct{}, 64),
+		activity: activity{clients: map[*conn]client{}},
 		batch:    p.NewBatch(),
 		changes:  map[string]*change{},
 		cards:    map[string]card{},
@@ -115,6 +118,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 
 func (db *DB) run() {
 	for first := range db.requests {
+		db.longest = max(db.longest, len(db.requests))
 		db.start(first)
 		for n := 1; n < maxBatch && len(db.requests) > 0; n++ {
 			db.start(<-db.requests)

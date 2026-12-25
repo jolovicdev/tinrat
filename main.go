@@ -19,7 +19,7 @@ func main() {
 	schemaFile := flag.String("schema", "schema.json", "folders and their indexes")
 	backups := flag.String("backups", "", "copy the database into a new folder in here every hour")
 	keep := flag.Int("keep", 24, "how many backups to keep")
-	admin := flag.String("admin", "", "address for /health and /metrics, for example localhost:7071")
+	admin := flag.String("admin", "", "address for the dashboard, /health and /metrics, for example localhost:7071")
 	flag.BoolVar(&verbose, "v", false, "log every request")
 	flag.Parse()
 
@@ -45,9 +45,15 @@ func main() {
 	if err != nil {
 		die(err)
 	}
+	backupNow := make(chan chan error)
 	if *admin != "" {
+		d := &dashboard{
+			db: db, secret: []byte(secret), password: os.Getenv("TINRAT_ADMIN_PASSWORD"),
+			dir: *dir, backups: *backups, keep: *keep, backupNow: backupNow,
+		}
+		go db.watchActivity()
 		go func() {
-			s := &http.Server{Addr: *admin, Handler: http.HandlerFunc(db.admin), ReadTimeout: helloTime}
+			s := &http.Server{Addr: *admin, Handler: d.handler(), ReadTimeout: helloTime}
 			die(s.ListenAndServe())
 		}()
 	}
@@ -63,15 +69,22 @@ func main() {
 	if *backups != "" {
 		hour = time.Tick(time.Hour)
 	}
+	backup := func(now time.Time) error {
+		err := db.backup(*backups, *keep, now)
+		if err != nil {
+			say("tinrat", "error", "backup: ", err)
+		} else {
+			say("tinrat", "backup", *backups)
+		}
+		return err
+	}
 	for {
 		// Backups run here, so that stopping waits for one to finish.
 		select {
 		case now := <-hour:
-			if err := db.backup(*backups, *keep, now); err != nil {
-				say("tinrat", "error", "backup: ", err)
-			} else {
-				say("tinrat", "backup", *backups)
-			}
+			backup(now)
+		case finished := <-backupNow:
+			finished <- backup(time.Now())
 		case <-stop.Done():
 			finished := make(chan struct{})
 			db.requests <- request{done: func(uint64, error) { close(finished) }}

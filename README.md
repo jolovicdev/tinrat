@@ -24,9 +24,24 @@ Describe your folders in `schema.json`. Each folder lists its indexes, and each 
 TINRAT_SECRET=change-me tinrat -schema schema.json -dir data -addr :7070
 ```
 
-`-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own. Both ask the part that writes, so they fail when saves are stuck. They need no token, so keep that address private.
+`-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own. Both ask the part that writes, so they fail when saves are stuck. They need no token, so keep that address private. The [dashboard](#dashboard) is there too.
 
 Tinrat doesn't do TLS, so put a proxy such as Caddy or nginx in front of it.
+
+## Dashboard
+
+```bash
+TINRAT_SECRET=change-me TINRAT_ADMIN_PASSWORD=choose-one tinrat -admin localhost:7071
+```
+
+Open http://localhost:7071 and log in with that password. Without `TINRAT_ADMIN_PASSWORD` there is no dashboard. It is part of the program, so there is nothing else to install.
+
+- **Live** shows which queries clients share, how many watch each one, and when updates go out.
+- **Data** opens folders and cards, filters by the indexes you have, and follows changes. It only reads.
+- **Performance** has the last five minutes of saves, reads, how long they took, and the line for the writer.
+- **Server** has the schema, how far new indexes are, and the backups, with a button to make one now.
+
+Whoever has the password can read everything, so reach it from elsewhere through an SSH tunnel or a proxy with TLS.
 
 ## Paths
 

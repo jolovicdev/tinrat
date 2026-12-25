@@ -2,6 +2,8 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -53,6 +55,7 @@ type live struct {
 	inTop   map[string]string // writer's top-K: card name -> sort key (when limit > 0)
 	worst   entry             // writer's K-th best entry (when len(inTop) > 0)
 	wake    chan struct{}
+	updates atomic.Int64 // sent to all watches
 
 	mu           sync.Mutex
 	rev          uint64
@@ -98,6 +101,8 @@ func (l *live) run(db *DB) {
 				}
 				news[name] = &value{card: c, field: l.field}
 			}
+			l.updates.Add(1)
+			db.activity.sent.Add(int64(len(watches)))
 			for w := range watches {
 				if !w.push(rev, news) {
 					delete(watches, w)
@@ -151,9 +156,11 @@ func (db *DB) watch(w *watch) error {
 		close(registered)
 	}}
 	<-registered
+	began := time.Now()
 	db.reading <- struct{}{}
 	cards, err := w.read(snapshot)
 	<-db.reading
+	db.activity.reads.add(time.Since(began))
 	snapshot.Close()
 	if err != nil {
 		db.unwatch(w)

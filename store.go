@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -31,12 +32,14 @@ type query struct {
 	group string // the part of the key every match shares
 	desc  bool
 	limit int
+
+	filter Filter // as the client asked
 }
 
 type span struct{ lo, hi string }
 
 func (p place) query(f Filter) (query, error) {
-	q := query{place: p, desc: f.Desc, limit: f.Limit}
+	q := query{place: p, filter: f, desc: f.Desc, limit: f.Limit}
 	if f.Limit < 0 {
 		return q, errors.New("limit can't be negative")
 	}
@@ -253,8 +256,12 @@ func readFields(data *pebble.Iterator, path, prefix string) (card, error) {
 }
 
 func (db *DB) get(q query) (cards map[string]card, rev uint64, err error) {
+	began := time.Now()
 	db.reading <- struct{}{}
-	defer func() { <-db.reading }()
+	defer func() {
+		<-db.reading
+		db.activity.reads.add(time.Since(began))
+	}()
 	snapshot := db.pebble.NewSnapshot()
 	defer snapshot.Close()
 	if rev, err = revision(snapshot); err != nil {

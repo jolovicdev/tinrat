@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Tinrat</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+
+<canvas id="land"></canvas>
+
+<form id="login" hidden>
+  <h1>Tinrat</h1>
+  <label for="password">Admin password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button>Log in</button>
+  <p role="alert"></p>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <a class="name" href="#/live">Tinrat</a>
+    <nav>
+      <a href="#/live">Live</a>
+      <a href="#/data">Data</a>
+      <a href="#/performance">Performance</a>
+      <a href="#/server">Server</a>
+    </nav>
+    <p id="health" role="status"></p>
+    <button id="logout">Log out</button>
+  </header>
+  <main></main>
+</div>
+</html>

@@ -19,7 +19,8 @@ const (
 type index struct {
 	number int
 	fields []string
-	ready  atomic.Bool // every card is in
+	ready  atomic.Bool            // every card is in
+	built  atomic.Pointer[string] // how far the build is, as a key. nil if it hasn't started
 }
 
 func (x *index) prefix(dir string) string {
@@ -121,10 +122,16 @@ func (db *DB) recordIndexes(ready ...*index) {
 	db.batch.Set([]byte("m/indexes"), text, nil)
 }
 
+// keys returns the range of d keys that holds the folder. With a * in the pattern, other folders may be in it too.
+func (f *folder) keys() (lo, hi string) {
+	fixed, _, _ := strings.Cut("d"+f.pattern+"/", "*")
+	return fixed, after(fixed)
+}
+
 // build adds the next cards to the index, from a key on. It returns the key to go on from, or "" at the end.
 func (db *DB) build(f *folder, x *index, from string) string {
-	fixed, _, _ := strings.Cut("d"+f.pattern+"/", "*")
-	data, err := db.pebble.NewIter(&pebble.IterOptions{LowerBound: []byte(fixed), UpperBound: []byte(after(fixed))})
+	lo, hi := f.keys()
+	data, err := db.pebble.NewIter(&pebble.IterOptions{LowerBound: []byte(lo), UpperBound: []byte(hi)})
 	if err != nil {
 		die(err)
 	}
@@ -165,6 +172,7 @@ func (db *DB) buildRest(f *folder, x *index, from string) {
 			done:  func(uint64, error) { built <- struct{}{} },
 		}
 		<-built
+		x.built.Store(new(from))
 	}
 	db.requests <- request{
 		alone: true,
