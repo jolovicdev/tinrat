@@ -154,12 +154,19 @@ func (q query) read(r pebble.Reader) (map[string]card, error) {
 		return nil, err
 	}
 	defer keys.Close()
-	data, err := r.NewIter(nil)
-	if err != nil {
-		return nil, err
+	var data *pebble.Iterator
+	if q.index != nil || q.desc {
+		data, err = r.NewIter(nil)
+		if err != nil {
+			return nil, err
+		}
+		defer data.Close()
 	}
-	defer data.Close()
 
+	prefixLen := 0
+	if q.index != nil {
+		prefixLen = len(q.index.prefix(q.dir))
+	}
 	start, next := keys.First, keys.Next
 	if q.desc {
 		start, next = keys.Last, keys.Prev
@@ -167,9 +174,15 @@ func (q query) read(r pebble.Reader) (map[string]card, error) {
 	size := 0
 	for ok := start(); ok && (q.limit == 0 || len(cards) < q.limit); {
 		var name string
+		var c card
 		if q.index != nil {
-			name = q.index.name(q.dir, string(keys.Key()))
+			rest := string(keys.Key()[prefixLen:])
+			for range q.index.fields {
+				rest = rest[encodedLen(rest):]
+			}
+			name = rest
 			ok = next()
+			c, err = readCard(data, q.dir+"/"+name)
 		} else {
 			var found bool
 			if name, _, found = strings.Cut(string(keys.Key()[len(q.lo):]), "/"); !found {
@@ -178,11 +191,12 @@ func (q query) read(r pebble.Reader) (map[string]card, error) {
 			}
 			if q.desc {
 				ok = keys.SeekLT([]byte(q.lo + name + "/"))
+				c, err = readCard(data, q.dir+"/"+name)
 			} else {
-				ok = keys.SeekGE([]byte(after(q.lo + name + "/")))
+				c, err = readCard(keys, q.dir+"/"+name)
+				ok = keys.Valid()
 			}
 		}
-		c, err := readCard(data, q.dir+"/"+name)
 		if err != nil {
 			return nil, err
 		}
@@ -200,7 +214,8 @@ func (q query) readOne(r pebble.Reader) (card, error) {
 		return nil, err
 	}
 	defer data.Close()
-	c, err := readFields(data, q.cardPath(), q.group)
+	cardPath := q.cardPath()
+	c, err := readFields(data, cardPath, q.group)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +223,7 @@ func (q query) readOne(r pebble.Reader) (card, error) {
 	if len(c) > 0 || q.field == "" {
 		return c, nil
 	}
-	v, err := get(r, "d"+q.cardPath()+"/"+q.field)
+	v, err := get(r, "d"+cardPath+"/"+q.field)
 	if v != "" {
 		c[q.field] = v
 	}
@@ -224,12 +239,14 @@ func readCard(data *pebble.Iterator, path string) (card, error) {
 // readFields reads the part of a card whose keys start with prefix, just as it is on disk.
 func readFields(data *pebble.Iterator, path, prefix string) (card, error) {
 	c := card{}
-	for ok := data.SeekGE([]byte(prefix)); ok && bytes.HasPrefix(data.Key(), []byte(prefix)); ok = data.Next() {
+	prefixBytes := []byte(prefix)
+	baseLen := 2 + len(path) // len("d" + path + "/")
+	for ok := data.SeekGE(prefixBytes); ok && bytes.HasPrefix(data.Key(), prefixBytes); ok = data.Next() {
 		v, err := data.ValueAndErr()
 		if err != nil {
 			return nil, err
 		}
-		c[string(data.Key()[len("d"+path+"/"):])] = string(v)
+		c[string(data.Key()[baseLen:])] = string(v)
 	}
 	return c, data.Error()
 }
