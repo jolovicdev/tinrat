@@ -19,7 +19,7 @@ func main() {
 	schemaFile := flag.String("schema", "schema.json", "folders and their indexes")
 	backups := flag.String("backups", "", "copy the database into a new folder in here every hour")
 	keep := flag.Int("keep", 24, "how many backups to keep")
-	admin := flag.String("admin", "", "address for /health and /metrics, for example localhost:7071")
+	admin := flag.String("admin", "", "address for /health, /metrics and /revoke, for example localhost:7071")
 	flag.BoolVar(&verbose, "v", false, "log every request")
 	flag.Parse()
 

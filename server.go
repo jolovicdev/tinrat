@@ -95,6 +95,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	c.serve(asks)
+	c.db.logins.remove(c)
 	if !c.joined.IsZero() {
 		say(c.token.User, "leave", "after ", time.Since(c.joined).Round(time.Second))
 	}
@@ -210,7 +211,7 @@ func (c *conn) answer(a ask) error {
 	if c.joined.IsZero() {
 		return errors.New("say hello first")
 	}
-	if !time.Now().Before(c.token.Expires) {
+	if c.db.logins.expired(c.token) {
 		return errExpired
 	}
 	if a.Do == "unwatch" {
@@ -355,33 +356,34 @@ func (c *conn) hello(a ask) error {
 	if err != nil {
 		return err
 	}
-	if !time.Now().Before(t.Expires) {
-		return errExpired
-	}
 	if !c.joined.IsZero() && t.User != c.token.User {
 		return errors.New("this connection belongs to another user")
 	}
 	r := request{done: func(rev uint64, _ error) {
 		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, User: t.User, ExpiresIn: max(1, time.Until(t.Expires).Milliseconds())})
 	}}
-	if a.Session != "" && c.link == nil {
+	joins := a.Session != "" && c.link == nil
+	if joins {
 		if len(a.Session) > maxSession {
 			return fmt.Errorf("session is over %d bytes", maxSession)
 		}
 		if err := checkName(a.Session); err != nil {
 			return err
 		}
-		c.link, c.session = newLink(t.User, a.Session), a.Session
-		r.do = func() error { c.db.connect(c.link); return nil }
 	} else if a.Session != "" && a.Session != c.session {
 		return errors.New("this connection already has a session")
 	}
-	c.token = t
+	if !c.db.logins.add(c, t) {
+		return errExpired
+	}
+	if joins {
+		c.link, c.session = newLink(t.User, a.Session), a.Session
+		r.do = func() error { c.db.connect(c.link); return nil }
+	}
 	if c.joined.IsZero() {
 		c.joined = time.Now()
 		say(t.User, "join")
 	}
-	c.expiry.Reset(time.Until(t.Expires))
 	for id, w := range c.watches {
 		if !allowed(t.Read, w.path()) {
 			w.end(failure(id, notAllowed("read", w.path())))

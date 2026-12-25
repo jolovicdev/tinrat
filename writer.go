@@ -3,6 +3,7 @@ package main
 import (
 	"maps"
 	"strconv"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -17,6 +18,7 @@ type DB struct {
 	folders  []*folder
 	requests chan request
 	reading  chan struct{} // limits how many queries run at once
+	logins   logins
 
 	// Everything below belongs to the writer.
 	rev      uint64
@@ -62,6 +64,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 		folders:  folders,
 		requests: make(chan request, maxBatch),
 		reading:  make(chan struct{}, 64),
+		logins:   logins{conns: map[string]map[*conn]bool{}, revoked: map[string]time.Time{}},
 		batch:    p.NewBatch(),
 		changes:  map[string]*change{},
 		cards:    map[string]card{},
@@ -76,6 +79,9 @@ func Open(dir string, schema Schema) (*DB, error) {
 		return nil, err
 	}
 	if err := db.dropSessions(); err != nil {
+		return nil, err
+	}
+	if err := db.loadRevoked(); err != nil {
 		return nil, err
 	}
 	db.flush()

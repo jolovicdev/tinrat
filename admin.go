@@ -10,8 +10,12 @@ import (
 
 var adminTime = 5 * time.Second
 
-// admin answers /health and /metrics. Both ask the writer, so they fail when saves are stuck.
+// admin answers /health, /metrics and /revoke. The first two ask the writer, so they fail when saves are stuck.
 func (db *DB) admin(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/revoke" {
+		db.answerRevoke(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), adminTime)
 	defer cancel()
 	metrics, err := db.metrics(ctx)

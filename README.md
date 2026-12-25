@@ -24,7 +24,7 @@ Describe your folders in `schema.json`. Each folder lists its indexes, and each 
 TINRAT_SECRET=change-me tinrat -schema schema.json -dir data -addr :7070
 ```
 
-`-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own. Both ask the part that writes, so they fail when saves are stuck. They need no token, so keep that address private.
+`-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own, and takes `/revoke`, which [ends tokens early](#tokens). The first two ask the part that writes, so they fail when saves are stuck. None of them needs a token, so keep that address private.
 
 Tinrat doesn't do TLS, so put a proxy such as Caddy or nginx in front of it.
 
@@ -180,6 +180,14 @@ function token(user) {
 ```
 
 Access to a path covers everything below it. Writing `/users/leo/address/city` turns a plain value at `/users/leo/address` into an object. A filter needs access to the whole folder, so fields that only some people may read belong in a folder of their own.
+
+A token works until it expires, so keep that short. To end a user's tokens at once, for example because their rights changed, tell the `-admin` address, with the time when the last of them would expire:
+
+```bash
+curl localhost:7071/revoke -d user=leo -d until=2030-01-31T12:15:00Z
+```
+
+If your tokens last 15 minutes, that is 15 minutes from now. The user's clients then ask your app for a new token, as if theirs had expired. A token that expires later than `until` works, so change what your app hands out first. This is on disk before you get an answer, so it also holds after a restart.
 
 ## Protocol
 
