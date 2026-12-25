@@ -183,7 +183,7 @@ Access to a path covers everything below it. Writing `/users/leo/address/city` t
 
 ## Protocol
 
-Every message is JSON. The client picks an `id` and each reply carries it. The first message must be `hello`.
+Every message is JSON. Those over 16 KB are compressed if the client supports `permessage-deflate`, as browsers, Node and Python do. The client picks an `id` and each reply carries it. The first message must be `hello`.
 
 ```
 {"id":1,"do":"hello","token":"…","session":"f3a9…"}          {"id":1,"ok":true,"rev":1041,"user":"leo","expiresIn":900000}

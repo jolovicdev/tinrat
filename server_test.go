@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -392,4 +395,54 @@ func TestErrorCodes(t *testing.T) {
 	p.indexes[2].ready.Store(false)
 	c.send(`{"id":3,"do":"get","path":"/users","sort":"age"}`)
 	c.want(`{"id":3,"error":"the index on /users for age is still being built","code":"index-not-ready"}`)
+}
+
+func TestCompression(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	db.fill(t, 3)
+	var received atomic.Int64
+	s := httptest.NewServer(&server{db, []byte(testSecret)})
+	defer s.Close()
+	ws, r, err := websocket.Dial(context.Background(), s.URL, &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+		HTTPClient: &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := net.Dial(network, addr)
+			return countingConn{c, &received}, err
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	if got := r.Header.Get("Sec-WebSocket-Extensions"); !strings.HasPrefix(got, "permessage-deflate") {
+		t.Fatalf("extensions are %q", got)
+	}
+	ws.SetReadLimit(-1)
+	c := testConn{t, ws}
+	c.hello()
+	c.send(`{"id":2,"do":"get","path":"/private"}`)
+	_, got, err := ws.Read(context.Background())
+	if err != nil || len(got) < 3_000_000 {
+		t.Fatalf("got %d bytes, %v", len(got), err)
+	}
+	if n := received.Load(); n > 100_000 {
+		t.Errorf("%d bytes on the line", n)
+	}
+
+	// The limit for a message counts what it unpacks to.
+	c.send(`{"id":3,"do":"` + strings.Repeat("x", 3<<20) + `"}`)
+	if _, got, err := ws.Read(context.Background()); err == nil {
+		t.Errorf("got %s", got)
+	}
+}
+
+type countingConn struct {
+	net.Conn
+	received *atomic.Int64
+}
+
+func (c countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.received.Add(int64(n))
+	return n, err
 }

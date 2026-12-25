@@ -17,6 +17,7 @@ const (
 	timePerByte = 20 * time.Microsecond // 50 KB a second, the slowest line that works
 	maxSession  = 128
 	maxHolds    = 1000 // for one session
+	minCompress = 16 << 10
 )
 
 var pingEvery = 20 * time.Second
@@ -60,7 +61,12 @@ type conn struct {
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Any site may connect: access comes from the token in the first message, not from cookies.
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	// An update goes to every watcher and would be compressed for each of them, so only long messages are.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify:   true,
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: minCompress,
+	})
 	if err != nil {
 		return
 	}
