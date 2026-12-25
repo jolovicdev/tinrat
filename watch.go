@@ -16,18 +16,18 @@ const (
 )
 
 type message struct {
-	ID        int64           `json:"id"`
-	OK        bool            `json:"ok,omitzero"`
-	Rev       uint64          `json:"rev,omitzero"`
-	User      string          `json:"user,omitzero"`      // whom the token is for
-	Card      bool            `json:"card,omitzero"`      // the save replaced a whole card, so held fields stayed
-	ExpiresIn int64           `json:"expiresIn,omitzero"` // milliseconds until the token does
-	Result    map[string]card `json:"result,omitzero"`
-	Cards     map[string]card `json:"cards,omitzero"`
-	Gone      []string        `json:"gone,omitzero"`
-	Value     *value          `json:"value,omitzero"` // takes the place of result, cards and gone for one card or field
-	Again     bool            `json:"again,omitzero"`
-	Error     string          `json:"error,omitzero"`
+	ID        int64             `json:"id"`
+	OK        bool              `json:"ok,omitzero"`
+	Rev       uint64            `json:"rev,omitzero"`
+	User      string            `json:"user,omitzero"`      // whom the token is for
+	Card      bool              `json:"card,omitzero"`      // the save replaced a whole card, so held fields stayed
+	ExpiresIn int64             `json:"expiresIn,omitzero"` // milliseconds until the token does
+	Result    map[string]card   `json:"result,omitzero"`
+	Cards     map[string]*value `json:"cards,omitzero"`
+	Gone      []string          `json:"gone,omitzero"`
+	Value     *value            `json:"value,omitzero"` // takes the place of result, cards and gone for one card or field
+	Again     bool              `json:"again,omitzero"`
+	Error     string            `json:"error,omitzero"`
 }
 
 // liveKey separates limited watches by direction and limit while unlimited watches share by span.
@@ -91,8 +91,15 @@ func (l *live) run(db *DB) {
 			return
 		}
 		if len(cards) > 0 {
+			news := map[string]*value{}
+			for name, c := range cards {
+				if l.field != "" {
+					c = c.part(l.field)
+				}
+				news[name] = &value{card: c, field: l.field}
+			}
 			for w := range watches {
-				if !w.push(rev, cards) {
+				if !w.push(rev, news) {
 					delete(watches, w)
 					db.unwatch(w)
 				}
@@ -113,8 +120,8 @@ type watch struct {
 	over    bool
 	queued  bool
 	rev     uint64
-	cards   map[string]card // newest version of each card not sent yet
-	size    int             // bytes in cards
+	cards   map[string]*value // newest version of each card not sent yet
+	size    int               // bytes in cards
 }
 
 // watch sends the first result itself. Changes made meanwhile wait in the watch.
@@ -214,7 +221,7 @@ func (w *watch) start(first message) {
 }
 
 // push returns false once the watch is over.
-func (w *watch) push(rev uint64, cards map[string]card) bool {
+func (w *watch) push(rev uint64, cards map[string]*value) bool {
 	w.out.mu.Lock()
 	defer w.out.mu.Unlock()
 	if w.over {
@@ -224,17 +231,14 @@ func (w *watch) push(rev uint64, cards map[string]card) bool {
 		return true
 	}
 	if w.cards == nil {
-		w.cards = map[string]card{}
+		w.cards = map[string]*value{}
 	}
-	for name, c := range cards {
-		if w.field != "" {
-			c = c.part(w.field)
-		}
-		size := len(name) + c.size()
+	for name, v := range cards {
+		size := len(name) + v.size()
 		if old, ok := w.cards[name]; ok {
 			size -= len(name) + old.size()
 		}
-		w.cards[name] = c
+		w.cards[name] = v
 		w.size += size
 		w.out.waiting += size
 	}
@@ -279,18 +283,18 @@ func (w *watch) clear() {
 func (w *watch) news() message {
 	m := message{ID: w.id, Rev: w.rev}
 	if w.card != "" {
-		m.Value = w.value(w.cards)
+		m.Value = w.cards[w.card]
 		return m
 	}
-	for name, c := range w.cards {
-		if len(c) == 0 {
+	for name, v := range w.cards {
+		if len(v.card) == 0 {
 			m.Gone = append(m.Gone, name)
 			continue
 		}
 		if m.Cards == nil {
-			m.Cards = map[string]card{}
+			m.Cards = map[string]*value{}
 		}
-		m.Cards[name] = c
+		m.Cards[name] = v
 	}
 	return m
 }

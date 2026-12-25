@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -264,16 +265,23 @@ func (db *DB) get(q query) (cards map[string]card, rev uint64, err error) {
 }
 
 func (q query) value(cards map[string]card) *value {
-	return &value{cards[q.card], q.field}
+	return &value{card: cards[q.card], field: q.field}
 }
 
-// value is one card or field. It turns into JSON when it is sent, so nobody has to wait for that.
+// value is one card or field. It turns into JSON when it is first sent, so the writer doesn't have to wait
+// for that, and every client it goes to gets the same text.
 type value struct {
 	card
 	field string
+	once  sync.Once
+	text  []byte
+	err   error
 }
 
-func (v value) MarshalJSON() ([]byte, error) { return json.Marshal(v.at(v.field)) }
+func (v *value) MarshalJSON() ([]byte, error) {
+	v.once.Do(func() { v.text, v.err = json.Marshal(v.at(v.field)) })
+	return v.text, v.err
+}
 
 // get returns "" for a missing key. No stored value is empty.
 func get(r pebble.Reader, key string) (string, error) {

@@ -149,7 +149,7 @@ Every message is JSON. The client picks an `id` and each reply carries it. The f
 
 One goroutine makes every change. It takes all the saves that are waiting, up to 1,000, writes them as one batch, waits for the disk, tells the watchers and then answers. Reads don't wait for it.
 
-A filter is a range of index keys. When a card changes, its old and new index keys lead straight to the watches it matters to. Clients with the same watch share it, so the writer hands over a change once, however many are watching.
+A filter is a range of index keys. When a card changes, its old and new index keys lead straight to the watches it matters to. Clients with the same watch share it, so the writer hands over a change once and it is turned into JSON once, however many are watching.
 
 If the disk fails, the server stops instead of serving data that may not be saved. After a crash, the database holds every save that was confirmed. On `SIGTERM` or Ctrl-C it finishes the saves in line and a running backup, then exits.
 
