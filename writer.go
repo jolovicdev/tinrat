@@ -116,7 +116,7 @@ func Open(dir string, schema Schema) (*DB, error) {
 func (db *DB) run() {
 	for first := range db.requests {
 		db.start(first)
-		for n := 1; n < maxBatch && len(db.requests) > 0; n++ {
+		for n := 1; n < maxBatch && len(db.changes) < maxBatch && len(db.requests) > 0; n++ {
 			db.start(<-db.requests)
 		}
 		db.flush()

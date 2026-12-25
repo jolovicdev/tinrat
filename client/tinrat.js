@@ -43,6 +43,16 @@ export class Tinrat {
     return (await this.#ask({ do: 'delete', path })).rev
   }
 
+  // Makes all the saves or none, each of them like { do: 'set', path, value }. expect maps paths to the values
+  // they must still have, or null for nothing. If one doesn't, nothing is saved and error.unexpected is its path.
+  async batch(saves, expect) {
+    saves = saves.map(save => ({ ...save })) // the caller may change theirs before the reply is in
+    // A field that isn't there reads as undefined, and JSON would leave that out.
+    expect = [...expect instanceof Map ? expect : Object.entries(expect ?? {})].map(([path, value]) => [path, value ?? null])
+    const message = expect.length ? { do: 'batch', saves, expect: Object.fromEntries(expect) } : { do: 'batch', saves }
+    return (await this.#ask(message)).rev
+  }
+
   // Calls back with the full result now and after every change: a Map of cards for a folder,
   // the value itself for a card or field. If the watch fails, it calls back with (undefined, error).
   watch(path, query, callback) {
@@ -82,18 +92,23 @@ export class Tinrat {
     const text = encode({ id, ...message })
     if (message.do === 'get') this.#expect()
     return new Promise((resolve, reject) => {
-      this.#asked.set(id, { ...message, text, restore, resolve, reject })
+      this.#asked.set(id, { ...message, text, restore, resolve, reject, sent: this.#ready })
       this.#send(text)
     })
   }
 
   // #saved keeps #owned the same as what the server holds for this session.
   #saved({ do: what, path, restore }, reply) {
+    for (const released of reply.released ?? []) this.#release(released)
     if (what !== 'delete' && what !== 'set' || reply.card) return
-    for (const owned of this.#owned.keys()) {
-      if ((owned + '/').startsWith(path + '/')) this.#owned.delete(owned)
-    }
+    this.#release(path)
     if (restore) this.#owned.set(path, restore)
+  }
+
+  #release(path) {
+    for (const owned of this.#owned.keys()) {
+      if (inside(owned, path)) this.#owned.delete(owned)
+    }
   }
 
   #send(text) {
@@ -176,6 +191,8 @@ export class Tinrat {
   #receive(message) {
     // A renewed token can be for another user, and that takes a new connection.
     if (message.error === 'token expired' || message.error && message.id === 0 && this.#ready) {
+      const refused = this.#asked.get(message.id)
+      if (refused) refused.sent = false
       this.#socket.close()
       this.#retry()
       return
@@ -192,7 +209,11 @@ export class Tinrat {
     const asked = this.#asked.get(message.id)
     if (!asked) return
     this.#asked.delete(message.id)
-    if (message.error) return asked.reject(new Error(message.error))
+    if (message.error) {
+      const error = new Error(message.error)
+      if (message.unexpected) error.unexpected = message.unexpected
+      return asked.reject(error)
+    }
     this.#saved(asked, message)
     asked.resolve(message)
   }
@@ -214,10 +235,30 @@ export class Tinrat {
     this.#tries = 0
     this.#alive = false
     this.#probe()
+    this.#giveUp()
     // Unanswered saves go last, because they are newer.
     for (const text of this.#owned.values()) this.#send(text)
-    for (const { text } of this.#asked.values()) this.#send(text)
+    for (const asked of this.#asked.values()) {
+      asked.sent = true
+      this.#send(asked.text)
+    }
     for (const watch of this.#watches.values()) this.#restart(watch)
+  }
+
+  // A batch that expects something may have been saved without a reply. Sent again, it would fail on its own
+  // changes or do them twice. An older save of the same fields can't be sent again either, or it would undo a part.
+  // The server ignores the old connection by now, so the app can read what happened.
+  #giveUp() {
+    const lost = []
+    for (const [id, asked] of [...this.#asked].reverse()) {
+      if (!asked.sent || asked.do === 'get') continue
+      const saves = asked.saves ?? [asked]
+      if (!asked.expect && !saves.some(({ path }) => lost.some(other => inside(path, other) || inside(other, path)))) continue
+      lost.push(...saves.map(({ path }) => path))
+      for (const { do: what, path } of saves) if (what === 'delete') this.#release(path)
+      this.#asked.delete(id)
+      asked.reject(new Error('the connection was lost before the reply, so this may have been saved'))
+    }
   }
 
   #restart(watch) {
@@ -257,6 +298,8 @@ export class Tinrat {
     callback(new Map(structuredClone(watch.cards))) // the next result builds on ours
   }
 }
+
+const inside = (path, outer) => (path + '/').startsWith(outer + '/')
 
 function encode(message) {
   const text = JSON.stringify(message)

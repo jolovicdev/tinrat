@@ -61,10 +61,42 @@ function save(count) {
   }))
 }
 
+// Every batch counts one up and leaves a note. When a reply got lost, the note tells whether the batch was saved.
+let settling = false
+let counted = 0
+const lost = { saved: 0, not: 0 }
+async function count(db, who) {
+  for (let i = 0; !settling; i++) {
+    const note = `/messages/count/${who}-${i}`
+    for (;;) {
+      const n = await db.get('/private/count/n')
+      try {
+        await db.batch([
+          { do: 'update', path: '/private/count', value: { n: n + 1 } },
+          { do: 'set', path: note, value: { n: n + 1 } },
+        ], new Map([['/private/count/n', n], [note, undefined]]))
+        break
+      } catch (error) {
+        if (error.unexpected) {
+          assert.equal(error.unexpected, '/private/count/n')
+          continue
+        }
+        assert.match(error.message, /may have been saved/)
+        const saved = await db.get(note)
+        lost[saved ? 'saved' : 'not']++
+        if (saved) break
+      }
+    }
+    counted++
+  }
+}
+const counting = [saver, other, saver, other].map(count)
+
 for (let i = 0; i < 60; i++) {
   await save(20)
   await sleep(50)
 }
+settling = true
 console.log('settling')
 tokenLife = 1e6
 
@@ -78,6 +110,12 @@ async function until(check) {
     }
   }
 }
+
+await Promise.all(counting)
+assert.equal(await other.get('/private/count/n'), counted)
+assert.equal((await other.get('/messages/count')).size, counted)
+assert(lost.saved + lost.not > 0)
+await other.delete('/private/count')
 
 const asObject = cards => Object.fromEntries([...cards].sort())
 // Reconnecting restarts every watch, which hides mistakes in the updates. Go on without it for a while.
@@ -222,6 +260,7 @@ globalThis.WebSocket = class {
 globalThis.setInterval = f => ({ id: ticks.push(f) })
 globalThis.clearInterval = h => h?.id === undefined ? realClearInterval(h) : cleared.push(h)
 let staleClient
+let batchClient
 try {
   staleClient = new Tinrat('ws://unused', () => 'tok')
   await until(() => assert.equal(sockets.length, 1))
@@ -240,8 +279,54 @@ try {
   assert.equal(second.closed, true)
   assert.equal(cleared.some(h => h?.id === 1), true)
   assert.equal(cleared.some(h => h?.id === 2), true)
+
+  // What the client does with batches that got no reply.
+  staleClient.close()
+  sockets.length = 0
+  const texts = []
+  globalThis.WebSocket.prototype.send = text => texts.push(JSON.parse(text))
+  const connected = async count => {
+    await until(() => assert.equal(sockets.length, count))
+    texts.length = 0
+    const socket = sockets.at(-1)
+    socket.receive = message => socket.onmessage({ data: JSON.stringify(message) })
+    socket.receive({ id: 0, user: 'test', expiresIn: 60000 })
+    return socket
+  }
+  const resent = () => texts.filter(text => text.do !== 'unwatch').map(text => text.path ?? text.saves[0].path)
+  const write = (path, what = 'set') => [{ do: what, path, value: 1 }]
+  batchClient = new Tinrat('ws://unused', () => 'tok')
+  const socket = await connected(1)
+  for (const path of ['/a/1/x', '/a/2/x', '/a/3/x']) {
+    const held = batchClient.set(path, 1, { whileConnected: true })
+    socket.receive({ id: texts.at(-1).id, ok: true })
+    await held
+  }
+  const released = batchClient.batch(write('/a/1/x'))
+  socket.receive({ id: texts.at(-1).id, ok: true, released: ['/a/1/x'] })
+  await released
+  batchClient.set('/b/before', 1).catch(() => {})
+  const failed = [
+    batchClient.set('/c/1', { state: 'checking', other: 1 }),
+    batchClient.set('/c/1/state', 'ready'),
+    batchClient.batch([...write('/a/2', 'delete'), ...write('/c/1/state')], { '/a/2/x': undefined }),
+    batchClient.batch(write('/a/3'), { '/a/3/y': null }),
+  ].map(save => assert.rejects(save, /may have been saved/))
+  assert.deepEqual(texts.at(-2).expect, { '/a/2/x': null })
+  batchClient.batch(write('/a/3/y'), {}).catch(() => {})
+  batchClient.batch(write('/b/resent')).catch(() => {})
+  const refused = batchClient.batch(write('/b/refused'), { '/b/refused': null })
+  socket.receive({ id: texts.at(-1).id, error: 'token expired' })
+  batchClient.batch(write('/b/later'), { '/b/later': null }).catch(() => {})
+  await connected(2)
+  await Promise.all(failed)
+  assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent', '/b/refused', '/b/later'])
+  sockets.at(-1).onclose()
+  await Promise.all([assert.rejects(refused, /may have been saved/), connected(3)])
+  assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent'])
 } finally {
   staleClient?.close()
+  batchClient?.close()
   globalThis.WebSocket = realWebSocket
   globalThis.setInterval = realSetInterval
   globalThis.clearInterval = realClearInterval

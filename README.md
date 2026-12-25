@@ -79,6 +79,45 @@ async with Tinrat("wss://db.example.com", get_token) as db:
 
 Both clients reconnect and renew their token by themselves, send saves again if they got no reply, and restart their watches. If someone else changed the same field in between, the save that is sent again wins. If the new token is for another user, whatever had no reply yet fails instead, though it may have been saved, and held fields aren't put back. Watches go on as the new user. Reads don't wait for saves, so `await` a save before you read it back.
 
+## Batches
+
+A batch makes all of its saves or none, and no single read or watch message shows half of one:
+
+```js
+await db.batch([
+  { do: 'update', path: '/users/leo', value: { city: 'Rome' } },
+  { do: 'set', path: '/messages/rome/42', value: { from: 'leo', sent: 1042 } },
+  { do: 'delete', path: '/messages/paris/7' },
+])
+```
+
+After the saves you can list values that must still be the same, with `null` for nothing. If one isn't, nothing is saved. Here several workers try to get the same job, and one of them does:
+
+```js
+try {
+  await db.batch([{ do: 'set', path: '/jobs/7/owner', value: me }], { '/jobs/7/owner': null })
+} catch (error) {
+  if (!error.unexpected) throw error             // otherwise it is the path that was different
+}
+```
+
+```python
+try:
+    await db.batch([dict(do="set", path="/jobs/7/owner", value=me)], {"/jobs/7/owner": None})
+except tinrat.Unexpected:
+    pass
+```
+
+To change a value that others change too, read it, send a batch that expects what you read, and start over if that fails.
+
+- List every value your decision depends on, on any card. You need read access to them.
+- A whole card only matches with everything in it, also fields like `online`. So it's better to list the fields you need.
+- A value that changed and then changed back is still the same. If that matters, add a field that counts up.
+- A folder or filter can't be listed. To keep emails unique, for example, save `{ user: 'leo' }` as `/emails/leo@example.com` along with the user, and expect `null` there.
+- A batch can't delete a folder or use `whileConnected`, and no path in it can be inside another one.
+
+If the connection drops before the reply, the clients send a batch again like any other save, unless it expects something. Then it fails with `may have been saved`, because its own changes could be in the way by now, and so does an earlier save of the same fields that got no reply either. It won't be saved later on, so you can look which it was. Others may have written the same values, so if you need to know, let the batch also set a card with a random name, and look for that.
+
 ## Filters
 
 A filter has any number of `==`, then a range (`>`, `>=`, `<`, `<=`) or a `sort` on one more field. `desc` turns the order around and `limit` keeps the first results.
@@ -132,6 +171,9 @@ Every message is JSON. The client picks an `id` and each reply carries it. The f
  "where":[["city","==","Paris"]],"sort":"age"}               {"id":6,"rev":1044,"result":{"leo":{…}}}
                                                              {"id":6,"rev":1045,"cards":{"kim":{…}},"gone":["leo"]}
 {"id":6,"do":"unwatch"}                                      {"id":6,"ok":true}
+{"id":7,"do":"batch","saves":[
+ {"do":"set","path":"/users/leo/city","value":"Rome"}],
+ "expect":{"/users/leo/city":"Paris"}}                       {"id":7,"ok":true,"rev":1046,"released":["/users/leo/city"]}
 ```
 
 - `session` ties a client's connections together. Make it long and random. It only counts together with the token's `user`, so users can't touch each other's sessions.
@@ -142,6 +184,7 @@ Every message is JSON. The client picks an `id` and each reply carries it. The f
 - `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`.
 - `{"id":2,"error":"…"}` says what went wrong.
 - The reply to a `set` has `"card":true` if it replaced a whole card. Fields that belong to a session stayed then.
+- The reply to a `batch` lists as `released` the paths where it ended every session's hold: those of each `delete`, and of each `set` of a field. If something isn't as expected, there is an `error`, and `unexpected` is the path.
 - `"whileConnected":true` goes with a `set`. Adding `"restore":true` puts a field back after the server lost the session, and does nothing if the session never ended. It never replaces another value: one that no session owns stays as it is, and one that another session owns gets this session as a second owner. The clients use that when they reconnect.
 - If a session connects again, saves still on their way over its old connection are refused.
 
@@ -160,6 +203,7 @@ If the disk fails, the server stops instead of serving data that may not be save
 | Card | 1 MB, counting 64 bytes extra for every field |
 | One message to the server | 2 MB. A longer one closes the connection. |
 | One read | 16 MB |
+| One batch | 100 saves and expected values together |
 | Watches for one client | 1,000 |
 | Fields held by one session | 1,000 |
 | Objects and lists inside a card | 100 levels deep |

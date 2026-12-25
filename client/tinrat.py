@@ -4,8 +4,8 @@ import json
 import logging
 import random
 import secrets
-from collections import namedtuple
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import reduce
 from operator import getitem
 
@@ -18,6 +18,10 @@ CHECK_EVERY = 40
 
 class Error(Exception):
     """The server refused a request, or the client is closed."""
+
+
+class Unexpected(Error):
+    """A batch found something else than it expected, so it saved nothing."""
 
 
 class Tinrat:
@@ -66,6 +70,13 @@ class Tinrat:
     async def delete(self, path):
         return (await self._ask(dict(do="delete", path=path)))["rev"]
 
+    async def batch(self, saves, expect=None):
+        """Makes all the saves or none, each of them like dict(do="set", path=path, value=value).
+        expect maps paths to the values they must still have, or None for nothing. If one doesn't,
+        nothing is saved and it raises Unexpected."""
+        saves = [dict(save) for save in saves]  # the caller may change theirs before the reply is in
+        return (await self._ask(dict(do="batch", saves=saves, expect=expect)))["rev"]
+
     async def watch(self, path, **query):
         """Yields the full result now and after changes: a dict of cards for a folder,
         the value itself for a card or field. A slow reader skips to the newest result."""
@@ -99,19 +110,24 @@ class Tinrat:
         if message["do"] == "get":
             self._expect()
         reply = asyncio.get_running_loop().create_future()
-        self._asked[id] = _Asked(message, text, restore, reply)
+        self._asked[id] = _Asked(message, text, restore, reply, sent=bool(self._out))
         self._send(text)
         return await reply
 
     def _saved(self, asked, reply):
         """Keeps _owned the same as what the server holds for this session."""
+        for path in reply.get("released", ()):
+            self._release(path)
         if asked.message["do"] not in ("set", "delete") or "card" in reply:
             return
         path = asked.message["path"]
-        for owned in [p for p in self._owned if (p + "/").startswith(path + "/")]:
-            del self._owned[owned]
+        self._release(path)
         if asked.restore:
             self._owned[path] = asked.restore
+
+    def _release(self, path):
+        for owned in [p for p in self._owned if _inside(p, path)]:
+            del self._owned[owned]
 
     def _send(self, text):
         if self._out:
@@ -207,10 +223,12 @@ class Tinrat:
             self._probe()
             # Forget what the caller gave up on.
             self._asked = {id: asked for id, asked in self._asked.items() if not asked.reply.done()}
+            self._give_up()
             # Unanswered saves go last, because they are newer.
             for text in self._owned.values():
                 self._send(text)
             for asked in self._asked.values():
+                asked.sent = True
                 self._send(asked.text)
             for watch in self._watches.values():
                 self._restart(watch)
@@ -223,6 +241,8 @@ class Tinrat:
                     self._alive = True
                     message = json.loads(text)
                     if message.get("error") == "token expired":
+                        if refused := self._asked.get(message["id"]):
+                            refused.sent = False
                         return
                     if message["id"] != 0:
                         self._receive(message)
@@ -234,6 +254,28 @@ class Tinrat:
                 writer.cancel()
                 renewal.cancel()
                 check.cancel()
+
+    def _give_up(self):
+        """A batch that expects something may have been saved without a reply. Sent again, it would fail on its
+        own changes or do them twice. An older save of the same fields can't be sent again either, or it would
+        undo a part. The server ignores the old connection by now, so the app can read what happened."""
+        lost = []
+        for id, asked in reversed(list(self._asked.items())):
+            message = asked.message
+            if not asked.sent or message["do"] == "get":
+                continue
+            saves = message.get("saves", [message])
+            paths = [str(save.get("path")) for save in saves]
+            if not message.get("expect") and not any(
+                _inside(path, other) or _inside(other, path) for path in paths for other in lost
+            ):
+                continue
+            lost += paths
+            for save, path in zip(saves, paths):
+                if save.get("do") == "delete":
+                    self._release(path)
+            del self._asked[id]
+            asked.reply.set_exception(Error("the connection was lost before the reply, so this may have been saved"))
 
     def _restart(self, watch):
         watch.waiting = True
@@ -254,7 +296,8 @@ class Tinrat:
             if asked.reply.done():
                 return  # the caller gave up just now
             if "error" in message:
-                asked.reply.set_exception(Error(message["error"]))
+                error = Unexpected if "unexpected" in message else Error
+                asked.reply.set_exception(error(message["error"]))
             else:
                 asked.reply.set_result(message)
 
@@ -267,7 +310,13 @@ async def _write(socket, out):
         pass  # the reader sees it too
 
 
-_Asked = namedtuple("_Asked", "message text restore reply")
+@dataclass
+class _Asked:
+    message: dict
+    text: str
+    restore: str | None
+    reply: asyncio.Future
+    sent: bool
 
 
 class _Watch:
@@ -309,6 +358,10 @@ class _Watch:
             self.result = dict(items[:limit or None])
         self.changed.set()
         return True
+
+
+def _inside(path, outer):
+    return (path + "/").startswith(outer + "/")
 
 
 def _encode(**message):

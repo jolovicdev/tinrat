@@ -30,7 +30,9 @@ type ask struct {
 	Path           string
 	Value          json.RawMessage
 	WhileConnected bool
-	Restore        bool // set only what the session lost
+	Restore        bool                       // set only what the session lost
+	Saves          []json.RawMessage          // asks, read once there aren't too many
+	Expect         map[string]json.RawMessage // by path
 	Filter
 }
 
@@ -210,6 +212,12 @@ func (c *conn) answer(a ask) error {
 		c.out.reply(message{ID: a.ID, OK: true})
 		return nil
 	}
+	if a.Do == "batch" {
+		return c.batch(a)
+	}
+	if a.Expect != nil {
+		return errors.New("expect only works in a batch")
+	}
 	p, err := c.db.place(a.Path)
 	if err != nil {
 		return err
@@ -250,6 +258,31 @@ func (c *conn) answer(a ask) error {
 	return errors.New("unknown request " + a.Do)
 }
 
+// edit turns a set, update or delete into the fields it writes.
+func (a ask) edit(p place) (edit, error) {
+	if p.card == "" {
+		return nil, errors.New(a.Path + " is a folder, not a card")
+	}
+	if a.Do == "delete" {
+		return edit{p.field: ""}, nil
+	}
+	if a.Value == nil {
+		return nil, errors.New("no value")
+	}
+	var v any
+	if err := json.Unmarshal(a.Value, &v); err != nil {
+		return nil, err
+	}
+	e, err := p.edit(v)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := e[p.field]; !ok && a.Do == "set" {
+		e[p.field] = "" // clears what the new value doesn't cover
+	}
+	return e, nil
+}
+
 func (c *conn) save(a ask, p place) error {
 	link := c.link // the writer runs this later, when a hello may have set another one
 	r := request{from: link, done: func(rev uint64, err error) {
@@ -274,22 +307,9 @@ func (c *conn) save(a ask, p place) error {
 		c.db.requests <- r
 		return nil
 	}
-	if p.card == "" {
-		return errors.New(a.Path + " is a folder, not a card")
-	}
-	if a.Value == nil {
-		return errors.New("no value")
-	}
-	var v any
-	if err := json.Unmarshal(a.Value, &v); err != nil {
-		return err
-	}
-	e, err := p.edit(v)
+	e, err := a.edit(p)
 	if err != nil {
 		return err
-	}
-	if _, ok := e[p.field]; !ok && a.Do == "set" {
-		e[p.field] = "" // clears what the new value doesn't cover
 	}
 	if a.WhileConnected {
 		if a.Do != "set" || p.field == "" {

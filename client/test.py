@@ -120,11 +120,45 @@ async def main():
                         saves.append(saver.set(path, model[name]))
                 await asyncio.gather(*saves)
 
+            # Every batch counts one up and leaves a note. When a reply got lost, the note tells whether it was saved.
+            settling = False
+            lost = []
+
+            async def count_up(db, who):
+                counted = 0
+                while not settling:
+                    note = f"/messages/count/{who}-{counted}"
+                    while True:
+                        n = await db.get("/private/count/n")
+                        up = dict(n=(n or 0) + 1)
+                        saves = [dict(do="update", path="/private/count", value=up), dict(do="set", path=note, value=up)]
+                        try:
+                            await db.batch(saves, {"/private/count/n": n, note: None})
+                            break
+                        except tinrat.Unexpected as error:
+                            assert "/private/count/n" in str(error), error
+                        except tinrat.Error as error:
+                            assert "may have been saved" in str(error), error
+                            lost.append(await db.get(note))
+                            if lost[-1]:
+                                break
+                    counted += 1
+                return counted
+
+            counters = [asyncio.create_task(count_up(db, i)) for i, db in enumerate((saver, other, saver, other))]
+
             for _ in range(60):
                 await save(20)
                 await asyncio.sleep(0.05)
+            settling = True
             print("settling", flush=True)
             token_life = 1000
+
+            counted = sum(await asyncio.gather(*counters))
+            assert await other.get("/private/count/n") == counted
+            assert len(await other.get("/messages/count")) == counted
+            assert lost
+            await other.delete("/private/count")
 
             # Reconnecting restarts every watch, which hides mistakes in the updates. Go on without it for a while.
             for _ in range(200):
@@ -314,6 +348,7 @@ async def main():
         await refused(stranger.get("/users/a"), "bad token")
     await refused(saver.get("/users"), "closed")
     watch_updates()
+    await lost_replies()
     await dead_lines()
 
 
@@ -371,6 +406,73 @@ def watch_updates():
         pass
     else:
         raise AssertionError("expected UnicodeEncodeError for lone surrogate")
+
+
+async def lost_replies():
+    """What the client does with batches that got no reply."""
+    sockets = asyncio.Queue()
+
+    async def script(socket):
+        await socket.recv()
+        await socket.send(json.dumps(dict(id=0, ok=True, user="test", expiresIn=60000)))
+        sockets.put_nowait(socket)
+        await socket.wait_closed()
+
+    async def heard(socket):
+        while True:
+            message = json.loads(await asyncio.wait_for(socket.recv(), 5))
+            if message["do"] != "unwatch":
+                return message
+
+    def path(message):
+        return message["path"] if "path" in message else message["saves"][0]["path"]
+
+    async with serve(script, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with tinrat.Tinrat(f"ws://127.0.0.1:{port}", token) as db:
+
+            def batch(path, *expect, do="set"):
+                return asyncio.create_task(db.batch([dict(do=do, path=path, value=1)], *expect))
+
+            first = await sockets.get()
+            for held in ("/a/1/x", "/a/2/x", "/a/3/x"):
+                save = asyncio.create_task(db.set(held, 1, while_connected=True))
+                await first.send(json.dumps(dict(id=(await heard(first))["id"], ok=True, rev=1)))
+                await save
+            released = batch("/a/1/x")
+            await first.send(json.dumps(dict(id=(await heard(first))["id"], ok=True, rev=1, released=["/a/1/x"])))
+            await released
+
+            before = batch("/b/before")
+            lost = [
+                asyncio.create_task(db.set("/c/1", dict(state="checking", other=1))),
+                asyncio.create_task(db.set("/c/1/state", "ready")),
+                asyncio.create_task(
+                    db.batch([dict(do="delete", path="/a/2"), dict(do="set", path="/c/1/state", value=1)], {"/a/2/x": None})
+                ),
+                batch("/a/3", {"/a/3/y": None}),
+            ]
+            after = batch("/a/3/y", {})
+            resent = batch("/b/resent")
+            denied = batch("/b/refused", {"/b/refused": None})
+            for _ in range(8):
+                message = await heard(first)
+            await first.send(json.dumps(dict(id=message["id"], error="token expired")))
+            second = await sockets.get()
+            for task in lost:
+                await refused(task, "may have been saved")
+            texts = [path(await heard(second)) for _ in range(5)]
+            assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent", "/b/refused"], texts
+
+            second.transport.abort()
+            await asyncio.sleep(0)
+            later = batch("/b/later", {"/b/later": None})
+            third = await sockets.get()
+            await refused(denied, "may have been saved")
+            texts = [path(await heard(third)) for _ in range(4)]
+            assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent"], texts
+            for task in (before, after, resent, later):
+                task.cancel()
 
 
 async def dead_lines():
