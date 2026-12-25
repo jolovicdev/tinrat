@@ -21,7 +21,7 @@ const (
 
 var pingEvery = 20 * time.Second
 
-var errExpired = errors.New("token expired")
+var errExpired = coded{code: "token-expired", text: "token expired"}
 
 type ask struct {
 	ID             int64
@@ -117,7 +117,7 @@ func (c *conn) serve(asks <-chan []byte) {
 				err = c.answer(a)
 			}
 			if err != nil {
-				c.out.reply(message{ID: a.ID, Error: err.Error()})
+				c.out.reply(failure(a.ID, err))
 			}
 			switch {
 			case !verbose:
@@ -131,7 +131,7 @@ func (c *conn) serve(asks <-chan []byte) {
 				return
 			}
 			for id, w := range c.watches {
-				w.end(message{ID: id, Error: errExpired.Error()})
+				w.end(failure(id, errExpired))
 				c.unwatch(id)
 			}
 		}
@@ -225,7 +225,7 @@ func (c *conn) answer(a ask) error {
 	switch a.Do {
 	case "get", "watch":
 		if !allowed(c.token.Read, a.Path) {
-			return errors.New("not allowed to read " + a.Path)
+			return notAllowed("read", a.Path)
 		}
 		q, err := p.query(a.Filter)
 		if err != nil {
@@ -234,7 +234,7 @@ func (c *conn) answer(a ask) error {
 		if a.Do == "watch" {
 			c.unwatch(a.ID)
 			if len(c.watches) >= maxWatches {
-				return fmt.Errorf("a client can't have more than %d watches", maxWatches)
+				return coded{code: "too-many", text: fmt.Sprintf("a client can't have more than %d watches", maxWatches)}
 			}
 			w := &watch{query: q, id: a.ID, out: c.out}
 			if err := c.db.watch(w); err != nil {
@@ -251,7 +251,7 @@ func (c *conn) answer(a ask) error {
 		return nil
 	case "set", "update", "delete":
 		if !allowed(c.token.Write, a.Path) {
-			return errors.New("not allowed to write " + a.Path)
+			return notAllowed("write", a.Path)
 		}
 		return c.save(a, p)
 	}
@@ -288,7 +288,7 @@ func (c *conn) save(a ask, p place) error {
 	r := request{from: link, done: func(rev uint64, err error) {
 		c.out.countSave(-1, -len(a.Value))
 		if err != nil {
-			c.out.reply(message{ID: a.ID, Error: err.Error()})
+			c.out.reply(failure(a.ID, err))
 			return
 		}
 		c.out.reply(message{ID: a.ID, OK: true, Rev: rev, Card: a.Do == "set" && p.field == ""})
@@ -324,7 +324,7 @@ func (c *conn) save(a ask, p place) error {
 			return c.db.replace(p, e)
 		}
 		if a.WhileConnected && !c.db.canHold(link, p) {
-			return fmt.Errorf("a session can't hold more than %d fields", maxHolds)
+			return coded{code: "too-many", text: fmt.Sprintf("a session can't hold more than %d fields", maxHolds)}
 		}
 		if a.Restore && a.WhileConnected {
 			return c.db.restore(link, p, e)
@@ -378,7 +378,7 @@ func (c *conn) hello(a ask) error {
 	c.expiry.Reset(time.Until(t.Expires))
 	for id, w := range c.watches {
 		if !allowed(t.Read, w.path()) {
-			w.end(message{ID: id, Error: "not allowed to read " + w.path()})
+			w.end(failure(id, notAllowed("read", w.path())))
 			c.unwatch(id)
 		}
 	}

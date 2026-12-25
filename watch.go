@@ -16,20 +16,21 @@ const (
 )
 
 type message struct {
-	ID         int64             `json:"id"`
-	OK         bool              `json:"ok,omitzero"`
-	Rev        uint64            `json:"rev,omitzero"`
-	User       string            `json:"user,omitzero"`      // whom the token is for
-	Card       bool              `json:"card,omitzero"`      // the save replaced a whole card, so held fields stayed
-	ExpiresIn  int64             `json:"expiresIn,omitzero"` // milliseconds until the token does
-	Result     map[string]card   `json:"result,omitzero"`
-	Cards      map[string]*value `json:"cards,omitzero"`
-	Gone       []string          `json:"gone,omitzero"`
-	Value      *value            `json:"value,omitzero"` // takes the place of result, cards and gone for one card or field
-	Again      bool              `json:"again,omitzero"`
-	Released   []string          `json:"released,omitzero"` // paths where a batch ended every hold
-	Error      string            `json:"error,omitzero"`
-	Unexpected string            `json:"unexpected,omitzero"` // the path that stopped a batch
+	ID        int64             `json:"id"`
+	OK        bool              `json:"ok,omitzero"`
+	Rev       uint64            `json:"rev,omitzero"`
+	User      string            `json:"user,omitzero"`      // whom the token is for
+	Card      bool              `json:"card,omitzero"`      // the save replaced a whole card, so held fields stayed
+	ExpiresIn int64             `json:"expiresIn,omitzero"` // milliseconds until the token does
+	Result    map[string]card   `json:"result,omitzero"`
+	Cards     map[string]*value `json:"cards,omitzero"`
+	Gone      []string          `json:"gone,omitzero"`
+	Value     *value            `json:"value,omitzero"` // takes the place of result, cards and gone for one card or field
+	Again     bool              `json:"again,omitzero"`
+	Released  []string          `json:"released,omitzero"` // paths where a batch ended every hold
+	Error     string            `json:"error,omitzero"`
+	Code      string            `json:"code,omitzero"` // for errors that an app may react to
+	Path      string            `json:"path,omitzero"` // where a batch found something unexpected
 }
 
 // liveKey separates limited watches by direction and limit while unlimited watches share by span.

@@ -282,7 +282,7 @@ func TestTooManyHolds(t *testing.T) {
 	if err := c.save(ask{ID: 1, Do: "set", Value: []byte("1"), WhileConnected: true}, p); err != nil {
 		t.Fatal(err)
 	}
-	c.out.next(t, `{"id":1,"error":"a session can't hold more than 1000 fields"}`)
+	c.out.next(t, `{"id":1,"error":"a session can't hold more than 1000 fields","code":"too-many"}`)
 	c.request(t, ask{Do: "delete", Path: "/private/a/f0"})
 	c.hold(t, "/private/a/another", "1")
 

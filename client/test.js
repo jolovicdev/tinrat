@@ -77,11 +77,11 @@ async function count(db, who) {
         ], new Map([['/private/count/n', n], [note, undefined]]))
         break
       } catch (error) {
-        if (error.unexpected) {
-          assert.equal(error.unexpected, '/private/count/n')
+        if (error.code === 'unexpected') {
+          assert.equal(error.path, '/private/count/n')
           continue
         }
-        assert.match(error.message, /may have been saved/)
+        assert.equal(error.code, 'maybe-saved')
         const saved = await db.get(note)
         lost[saved ? 'saved' : 'not']++
         if (saved) break
@@ -226,23 +226,23 @@ changing.close()
 
 const guest = new Tinrat(url, () => token(['/users/a'], []))
 await guest.get('/users/a')
-await assert.rejects(guest.get('/users/ab'), /not allowed/)
+await assert.rejects(guest.get('/users/ab'), { code: 'not-allowed' })
 await assert.rejects(guest.set('/users/a', {}), /not allowed/)
 const refused = await new Promise(resolve => guest.watch('/users', {}, (_, error) => resolve(error)))
-assert.match(refused.message, /not allowed/)
+assert.equal(refused.code, 'not-allowed')
 
 const stranger = new Tinrat(url, () => 'nonsense')
 const unknown = new Promise(resolve => stranger.watch('/users', {}, (_, error) => resolve(error)))
 await assert.rejects(stranger.get('/users/a'), /bad token/)
-assert.match((await unknown).message, /bad token/)
+assert.equal((await unknown).code, 'bad-token')
 
 await assert.rejects(other.set('/private/e/online', 'ж'.repeat(1_050_000)), /over 2 MB/)
 await assert.rejects(other.set('/private/e/online', '😀'.repeat(1_050_000)), /over 2 MB/)
 await assert.rejects(other.set('/private/e/online', '€'.repeat(699_000)), /card is over/)
-await assert.rejects(other.set('/private/e/online', '€'.repeat(698_000)), /card is over/)
+await assert.rejects(other.set('/private/e/online', '€'.repeat(698_000)), { code: 'card-too-big' })
 
 for (const db of [saver, other, guest]) db.close()
-await assert.rejects(saver.get('/users'), /closed/)
+await assert.rejects(saver.get('/users'), { code: 'closed' })
 
 // A late message from a replaced socket must not reset liveness for the new socket.
 const realWebSocket = globalThis.WebSocket
@@ -311,7 +311,7 @@ try {
     batchClient.set('/c/1/state', 'ready'),
     batchClient.batch([...write('/a/2', 'delete'), ...write('/c/1/state')], { '/a/2/x': undefined }),
     batchClient.batch(write('/a/3'), { '/a/3/y': null }),
-  ].map(save => assert.rejects(save, /may have been saved/))
+  ].map(save => assert.rejects(save, { code: 'maybe-saved' }))
   assert.deepEqual(texts.at(-2).expect, { '/a/2/x': null })
   batchClient.batch(write('/a/3/y'), {}).catch(() => {})
   batchClient.batch(write('/b/resent')).catch(() => {})
@@ -322,7 +322,7 @@ try {
   await Promise.all(failed)
   assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent', '/b/refused', '/b/later'])
   sockets.at(-1).onclose()
-  await Promise.all([assert.rejects(refused, /may have been saved/), connected(3)])
+  await Promise.all([assert.rejects(refused, { code: 'maybe-saved' }), connected(3)])
   assert.deepEqual(resent(), ['/a/3/x', '/b/before', '/a/3/y', '/b/resent'])
 } finally {
   staleClient?.close()

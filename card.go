@@ -16,7 +16,7 @@ const (
 )
 
 var (
-	errCardSize = fmt.Errorf("card is over %d bytes", maxCard)
+	errCardSize = coded{code: "card-too-big", text: fmt.Sprintf("card is over %d bytes", maxCard)}
 	errPathSize = fmt.Errorf("path is over %d bytes", maxPath)
 )
 

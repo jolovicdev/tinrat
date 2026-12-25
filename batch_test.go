@@ -81,7 +81,7 @@ func TestBatchExpect(t *testing.T) {
 		if tt.holds {
 			c.want(`{"id":2,"ok":true,"rev":4,"released":["/private/none"]}`)
 		} else {
-			c.want(`{"id":2,"error":"` + tt.path + ` is not as expected","unexpected":"` + tt.path + `"}`)
+			c.want(`{"id":2,"error":"` + tt.path + ` is not as expected","code":"unexpected","path":"` + tt.path + `"}`)
 		}
 	}
 }
@@ -93,8 +93,8 @@ func TestBadBatches(t *testing.T) {
 	c.want(`{"id":1,"ok":true,"rev":2,"user":"leo"}`)
 	const good = `{"do":"set","path":"/users/leo","value":{"age":1}}`
 	for _, tt := range [][2]string{
-		{`"saves":[` + good + `,{"do":"set","path":"/users/bob","value":{}}]`, "not allowed to write /users/bob"},
-		{`"saves":[` + good + `],"expect":{"/messages/r1/a":null}`, "not allowed to read /messages/r1/a"},
+		{`"saves":[` + good + `,{"do":"set","path":"/users/bob","value":{}}]`, `not allowed to write /users/bob","code":"not-allowed`},
+		{`"saves":[` + good + `],"expect":{"/messages/r1/a":null}`, `not allowed to read /messages/r1/a","code":"not-allowed`},
 		{`"saves":[` + good + `],"expect":{"/users":null}`, "/users: /users is a folder, not a card"},
 		{`"saves":[` + good + `],"expect":{"/users/leo":5}`, "/users/leo: a card must be an object"},
 		{`"saves":[` + good + `],"expect":{"expect":{}}`, `path \"expect\" must start with /`},
@@ -145,10 +145,10 @@ func TestBatchSavesNothing(t *testing.T) {
 	}
 	close(busy)
 	c.want(`{"id":3,"ok":true,"rev":5}`)
-	c.want(`{"id":4,"error":"/private/big: card is over 1048576 bytes"}`)
+	c.want(`{"id":4,"error":"/private/big: card is over 1048576 bytes","code":"card-too-big"}`)
 	c.want(`{"id":7,"ok":true,"rev":5,"released":["/private/big/b","/private/big/a"]}`)
 	c.want(`{"id":5,"ok":true,"rev":5}`)
-	c.want(`{"id":6,"error":"/users/kim is not as expected","unexpected":"/users/kim"}`)
+	c.want(`{"id":6,"error":"/users/kim is not as expected","code":"unexpected","path":"/users/kim"}`)
 	db.expect(t, "/users/kim", `{"age":2}`)
 	db.expect(t, "/users/leo", `{"city":"Paris","online":true}`)
 	checkIndexes(t, db)
@@ -238,7 +238,7 @@ func TestTransfers(t *testing.T) {
 					if strings.Contains(string(raw), `"ok":true`) {
 						break
 					}
-					if !strings.Contains(string(raw), `"unexpected"`) {
+					if !strings.Contains(string(raw), `"code":"unexpected"`) {
 						t.Errorf("got %s", raw)
 						return
 					}

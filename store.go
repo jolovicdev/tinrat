@@ -130,7 +130,7 @@ func (f *folder) find(fields []string) (*index, error) {
 			continue
 		}
 		if !x.ready.Load() {
-			return nil, fmt.Errorf("the index on %s for %s is still being built", f.pattern, names)
+			return nil, coded{code: "index-not-ready", text: fmt.Sprintf("the index on %s for %s is still being built", f.pattern, names)}
 		}
 		return x, nil
 	}
@@ -202,7 +202,7 @@ func (q query) read(r pebble.Reader) (map[string]card, error) {
 			return nil, err
 		}
 		if size += len(name) + c.size(); size > maxRead {
-			return nil, fmt.Errorf("result is over %d bytes, use a limit", maxRead)
+			return nil, coded{code: "result-too-big", text: fmt.Sprintf("result is over %d bytes, use a limit", maxRead)}
 		}
 		cards[name] = c
 	}

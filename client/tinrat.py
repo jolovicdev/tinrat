@@ -17,11 +17,13 @@ CHECK_EVERY = 40
 
 
 class Error(Exception):
-    """The server refused a request, or the client is closed."""
+    """The server refused a request, or the client is closed. The code tells which, because the text may change.
+    It is None for a mistake in the request."""
 
-
-class Unexpected(Error):
-    """A batch found something else than it expected, so it saved nothing."""
+    def __init__(self, text, code=None, path=None):
+        super().__init__(text)
+        self.code = code
+        self.path = path  # where a batch found something unexpected
 
 
 class Tinrat:
@@ -49,7 +51,7 @@ class Tinrat:
         return self
 
     async def __aexit__(self, *_):
-        self._close(Error("closed"))
+        self._close(Error("closed", "closed"))
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
 
@@ -73,7 +75,7 @@ class Tinrat:
     async def batch(self, saves, expect=None):
         """Makes all the saves or none, each of them like dict(do="set", path=path, value=value).
         expect maps paths to the values they must still have, or None for nothing. If one doesn't,
-        nothing is saved and it raises Unexpected."""
+        nothing is saved, the error's code is "unexpected" and its path says which."""
         saves = [dict(save) for save in saves]  # the caller may change theirs before the reply is in
         return (await self._ask(dict(do="batch", saves=saves, expect=expect)))["rev"]
 
@@ -81,7 +83,7 @@ class Tinrat:
         """Yields the full result now and after changes: a dict of cards for a folder,
         the value itself for a card or field. A slow reader skips to the newest result."""
         if self._closed:
-            raise Error(*self._closed.args)
+            raise Error(str(self._closed), self._closed.code)
         id = self._next_id()
         watch = _Watch(_encode(id=id, do="watch", path=path, **query))
         self._expect()
@@ -104,7 +106,7 @@ class Tinrat:
 
     async def _ask(self, message, restore=None):
         if self._closed:
-            raise Error(*self._closed.args)
+            raise Error(str(self._closed), self._closed.code)
         id = self._next_id()
         text = _encode(id=id, **message)
         if message["do"] == "get":
@@ -211,10 +213,10 @@ class Tinrat:
             if reply.get("error") == "token expired":
                 return
             if "error" in reply:
-                return self._close(Error(reply["error"]))
+                return self._close(_failure(reply))
             # What one user asked for must not be done in the name of another.
             if self._user not in (None, reply["user"]):
-                self._fail_asked(Error("the user changed before the reply came"))
+                self._fail_asked(Error("the user changed before the reply came", "maybe-saved"))
                 self._owned.clear()
             self._user = reply["user"]
             self._tries = 0
@@ -275,7 +277,9 @@ class Tinrat:
                 if save.get("do") == "delete":
                     self._release(path)
             del self._asked[id]
-            asked.reply.set_exception(Error("the connection was lost before the reply, so this may have been saved"))
+            asked.reply.set_exception(
+                Error("the connection was lost before the reply, so this may have been saved", "maybe-saved")
+            )
 
     def _restart(self, watch):
         watch.waiting = True
@@ -286,7 +290,7 @@ class Tinrat:
         if watch := self._watches.get(id):
             if "error" in message:
                 del self._watches[id]
-                watch.fail(Error(message["error"]))
+                watch.fail(_failure(message))
             elif "again" in message or not watch.update(message):
                 self._restart(watch)
         elif id in self._asked:
@@ -296,8 +300,7 @@ class Tinrat:
             if asked.reply.done():
                 return  # the caller gave up just now
             if "error" in message:
-                error = Unexpected if "unexpected" in message else Error
-                asked.reply.set_exception(error(message["error"]))
+                asked.reply.set_exception(_failure(message))
             else:
                 asked.reply.set_result(message)
 
@@ -358,6 +361,10 @@ class _Watch:
             self.result = dict(items[:limit or None])
         self.changed.set()
         return True
+
+
+def _failure(message):
+    return Error(message["error"], message.get("code"), message.get("path"))
 
 
 def _inside(path, outer):

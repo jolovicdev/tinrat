@@ -71,13 +71,13 @@ async def fails(request, error):
     raise AssertionError(f"expected {error}")
 
 
-async def refused(request, reason):
+async def refused(request, code):
     try:
         await request
     except tinrat.Error as error:
-        assert reason in str(error), error
+        assert error.code == code, error
     else:
-        raise AssertionError(f"expected {reason}")
+        raise AssertionError(f"expected {code}")
 
 
 async def main():
@@ -135,10 +135,11 @@ async def main():
                         try:
                             await db.batch(saves, {"/private/count/n": n, note: None})
                             break
-                        except tinrat.Unexpected as error:
-                            assert "/private/count/n" in str(error), error
                         except tinrat.Error as error:
-                            assert "may have been saved" in str(error), error
+                            if error.code == "unexpected":
+                                assert error.path == "/private/count/n"
+                                continue
+                            assert error.code == "maybe-saved", error
                             lost.append(await db.get(note))
                             if lost[-1]:
                                 break
@@ -231,10 +232,10 @@ async def main():
             await brief.set("/private/a", dict(city="Rome"))  # keeps the held field
             big = "x" * 1_500_000
             await brief.set("/private/e/online", True, while_connected=True)
-            await refused(brief.set("/private/e/online", big, while_connected=True), "card is over")
+            await refused(brief.set("/private/e/online", big, while_connected=True), "card-too-big")
             await brief.set("/private/f/online", True, while_connected=True)
             await asyncio.gather(
-                refused(brief.set("/private/f/online", big, while_connected=True), "card is over"),
+                refused(brief.set("/private/f/online", big, while_connected=True), "card-too-big"),
                 brief.delete("/private/f/online"),
             )
             token_time = 1.5
@@ -332,7 +333,7 @@ async def main():
         async with tinrat.Tinrat(url, changing_token) as changing:
             await changing.set("/private/one/online", True, while_connected=True)
             await switched.wait()
-            await refused(changing.set("/private/late", dict(n=1)), "user changed")
+            await refused(changing.set("/private/late", dict(n=1)), "maybe-saved")
             await changing.set("/private/two", dict(n=2))
             assert await changing.get("/private/late") is None
 
@@ -342,10 +343,10 @@ async def main():
             await until(one_is_gone)
 
         await guest.get("/users/a")
-        await refused(guest.get("/users/ab"), "not allowed")
-        await refused(guest.set("/users/a", {}), "not allowed")
-        await refused(anext(guest.watch("/users")), "not allowed")
-        await refused(stranger.get("/users/a"), "bad token")
+        await refused(guest.get("/users/ab"), "not-allowed")
+        await refused(guest.set("/users/a", {}), "not-allowed")
+        await refused(anext(guest.watch("/users")), "not-allowed")
+        await refused(stranger.get("/users/a"), "bad-token")
     await refused(saver.get("/users"), "closed")
     watch_updates()
     await lost_replies()
@@ -460,7 +461,7 @@ async def lost_replies():
             await first.send(json.dumps(dict(id=message["id"], error="token expired")))
             second = await sockets.get()
             for task in lost:
-                await refused(task, "may have been saved")
+                await refused(task, "maybe-saved")
             texts = [path(await heard(second)) for _ in range(5)]
             assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent", "/b/refused"], texts
 
@@ -468,7 +469,7 @@ async def lost_replies():
             await asyncio.sleep(0)
             later = batch("/b/later", {"/b/later": None})
             third = await sockets.get()
-            await refused(denied, "may have been saved")
+            await refused(denied, "maybe-saved")
             texts = [path(await heard(third)) for _ in range(4)]
             assert texts == ["/a/3/x", "/b/before", "/a/3/y", "/b/resent"], texts
             for task in (before, after, resent, later):

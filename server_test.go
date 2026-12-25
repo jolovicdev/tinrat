@@ -109,9 +109,9 @@ func TestProtocol(t *testing.T) {
 	c.send(`{"id":1,"do":"get","path":"/users"}`)
 	c.want(`{"id":1,"error":"say hello first"}`)
 	c.send(`{"id":2,"do":"hello","token":"x.y"}`)
-	c.want(`{"id":2,"error":"bad token"}`)
+	c.want(`{"id":2,"error":"bad token","code":"bad-token"}`)
 	c.send(`{"id":3,"do":"hello","token":"` + signed(Token{User: "leo", Expires: time.Now().Add(-time.Second)}) + `"}`)
-	c.want(`{"id":3,"error":"token expired"}`)
+	c.want(`{"id":3,"error":"token expired","code":"token-expired"}`)
 	token := signed(Token{
 		User:    "leo",
 		Read:    []string{"/users", "/messages/r1"},
@@ -141,11 +141,11 @@ func TestProtocol(t *testing.T) {
 	c.want(`{"id":9,"ok":true,"rev":4}`)
 
 	for _, tt := range [][2]string{
-		{`"do":"get","path":"/messages/r10"`, "not allowed to read /messages/r10"},
+		{`"do":"get","path":"/messages/r10"`, `not allowed to read /messages/r10","code":"not-allowed`},
 		{`"do":"get","path":"/users/"`, `bad name \"\"`},
 		{`"do":"watch","path":"/users","where":[["name","==",1]]`, "no index on /users for name"},
-		{`"do":"set","path":"/users/leo2","value":{}`, "not allowed to write /users/leo2"},
-		{`"do":"delete","path":"/users"`, "not allowed to write /users"},
+		{`"do":"set","path":"/users/leo2","value":{}`, `not allowed to write /users/leo2","code":"not-allowed`},
+		{`"do":"delete","path":"/users"`, `not allowed to write /users","code":"not-allowed`},
 		{`"do":"set","path":"/users/leo"`, "no value"},
 		{`"do":"set","path":"/users/leo","value":5`, "a card must be an object"},
 		{`"do":"set","path":"/users/leo","value":{"a/b":5}`, `bad name \"a/b\"`},
@@ -171,9 +171,9 @@ func TestTokenExpires(t *testing.T) {
 	hello("1", 300*time.Millisecond, "/")
 	c.send(`{"id":2,"do":"watch","path":"/users"}`)
 	c.want(`{"id":2,"rev":2,"result":{}}`)
-	c.want(`{"id":2,"error":"token expired"}`)
+	c.want(`{"id":2,"error":"token expired","code":"token-expired"}`)
 	c.send(`{"id":3,"do":"get","path":"/users"}`)
-	c.want(`{"id":3,"error":"token expired"}`)
+	c.want(`{"id":3,"error":"token expired","code":"token-expired"}`)
 
 	hello("4", 200*time.Millisecond, "/")
 	c.send(`{"id":40,"do":"watch","path":"/users"}`)
@@ -187,7 +187,7 @@ func TestTokenExpires(t *testing.T) {
 	c.send(`{"id":6,"do":"watch","path":"/private/leo"}`)
 	c.want(`{"id":6,"rev":2,"value":null}`)
 	c.send(`{"id":7,"do":"hello","token":"` + signed(Token{User: "leo", Read: []string{"/users"}, Expires: time.Now().Add(time.Hour)}) + `"}`)
-	c.want(`{"id":6,"error":"not allowed to read /private/leo"}`)
+	c.want(`{"id":6,"error":"not allowed to read /private/leo","code":"not-allowed"}`)
 	c.want(`{"id":7,"ok":true,"rev":2,"user":"leo"}`)
 	db.must(t, "set", "/users/leo/city", "Paris")
 	c.want(`{"id":5,"rev":3,"cards":{"leo":{"city":"Paris"}}}`)
@@ -370,11 +370,26 @@ func TestTooManyWatches(t *testing.T) {
 		c.want(fmt.Sprintf(`{"id":%d,"rev":2,"result":{}}`, i+2))
 	}
 	c.send(`{"id":5000,"do":"watch","path":"/users"}`)
-	c.want(`{"id":5000,"error":"a client can't have more than 1000 watches"}`)
+	c.want(`{"id":5000,"error":"a client can't have more than 1000 watches","code":"too-many"}`)
 	c.send(`{"id":2,"do":"watch","path":"/users"}`)
 	c.want(`{"id":2,"rev":2,"result":{}}`)
 	c.send(`{"id":3,"do":"unwatch"}`)
 	c.want(`{"id":3,"ok":true}`)
 	c.send(`{"id":5000,"do":"watch","path":"/users"}`)
 	c.want(`{"id":5000,"rev":2,"result":{}}`)
+}
+
+func TestErrorCodes(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	db.fill(t, 17)
+	c := dial(t, db)
+	c.hello()
+	c.send(`{"id":2,"do":"get","path":"/private"}`)
+	c.want(`{"id":2,"error":"result is over 16777216 bytes, use a limit","code":"result-too-big"}`)
+	c.send(`{"id":2,"do":"watch","path":"/private"}`)
+	c.want(`{"id":2,"error":"result is over 16777216 bytes, use a limit","code":"result-too-big"}`)
+	p, _ := db.place("/users")
+	p.indexes[2].ready.Store(false)
+	c.send(`{"id":3,"do":"get","path":"/users","sort":"age"}`)
+	c.want(`{"id":3,"error":"the index on /users for age is still being built","code":"index-not-ready"}`)
 }

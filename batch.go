@@ -28,11 +28,6 @@ type expected struct {
 	fields edit
 }
 
-// errUnexpected is the path where a batch found something else.
-type errUnexpected string
-
-func (path errUnexpected) Error() string { return string(path) + " is not as expected" }
-
 func (c *conn) batch(a ask) error {
 	if len(a.Saves) == 0 {
 		return errors.New("no saves")
@@ -59,7 +54,7 @@ func (c *conn) batch(a ask) error {
 			return err
 		}
 		if !allowed(c.token.Write, one.Path) {
-			return errors.New("not allowed to write " + one.Path)
+			return notAllowed("write", one.Path)
 		}
 		e, err := one.edit(p)
 		if err != nil {
@@ -86,7 +81,7 @@ func (c *conn) batch(a ask) error {
 			return err
 		}
 		if !allowed(c.token.Read, path) {
-			return errors.New("not allowed to read " + path)
+			return notAllowed("read", path)
 		}
 		e, err := ask{Do: "update", Path: path, Value: a.Expect[path]}.edit(p)
 		if err != nil {
@@ -104,8 +99,7 @@ func (c *conn) batch(a ask) error {
 		done: func(rev uint64, err error) {
 			c.out.countSave(-count, -size)
 			if err != nil {
-				path, _ := err.(errUnexpected)
-				c.out.reply(message{ID: a.ID, Error: err.Error(), Unexpected: string(path)})
+				c.out.reply(failure(a.ID, err))
 				return
 			}
 			c.out.reply(message{ID: a.ID, OK: true, Rev: rev, Released: released})
@@ -134,7 +128,7 @@ func (db *DB) saveAll(saves []save, expect []expected) (err error) {
 			c = c.part(x.field)
 		}
 		if !maps.EqualFunc(c, x.fields, found) {
-			return errUnexpected(x.path())
+			return coded{"unexpected", x.path() + " is not as expected", x.path()}
 		}
 	}
 	edits := map[*change][]edit{}

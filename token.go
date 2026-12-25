@@ -5,10 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"strings"
 	"time"
 )
+
+var errBadToken = coded{code: "bad-token", text: "bad token"}
 
 // Token is what the app's server signs for one user: base64url(json) + "." + base64url(hmac-sha256).
 type Token struct {
@@ -22,14 +23,14 @@ func parseToken(secret []byte, text string) (Token, error) {
 	var t Token
 	body, sum, _ := strings.Cut(text, ".")
 	if got, err := base64.RawURLEncoding.DecodeString(sum); err != nil || !hmac.Equal(got, sign(secret, body)) {
-		return t, errors.New("bad token")
+		return t, errBadToken
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil || json.Unmarshal(raw, &t) != nil {
-		return t, errors.New("bad token")
+		return t, errBadToken
 	}
 	if t.User == "" {
-		return t, errors.New("token has no user")
+		return t, coded{code: "bad-token", text: "token has no user"}
 	}
 	return t, nil
 }

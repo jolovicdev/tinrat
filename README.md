@@ -97,15 +97,16 @@ After the saves you can list values that must still be the same, with `null` for
 try {
   await db.batch([{ do: 'set', path: '/jobs/7/owner', value: me }], { '/jobs/7/owner': null })
 } catch (error) {
-  if (!error.unexpected) throw error             // otherwise it is the path that was different
+  if (error.code !== 'unexpected') throw error   // error.path is the one that was different
 }
 ```
 
 ```python
 try:
     await db.batch([dict(do="set", path="/jobs/7/owner", value=me)], {"/jobs/7/owner": None})
-except tinrat.Unexpected:
-    pass
+except tinrat.Error as error:
+    if error.code != "unexpected":
+        raise
 ```
 
 To change a value that others change too, read it, send a batch that expects what you read, and start over if that fails.
@@ -116,7 +117,25 @@ To change a value that others change too, read it, send a batch that expects wha
 - A folder or filter can't be listed. To keep emails unique, for example, save `{ user: 'leo' }` as `/emails/leo@example.com` along with the user, and expect `null` there.
 - A batch can't delete a folder or use `whileConnected`, and no path in it can be inside another one.
 
-If the connection drops before the reply, the clients send a batch again like any other save, unless it expects something. Then it fails with `may have been saved`, because its own changes could be in the way by now, and so does an earlier save of the same fields that got no reply either. It won't be saved later on, so you can look which it was. Others may have written the same values, so if you need to know, let the batch also set a card with a random name, and look for that.
+If the connection drops before the reply, the clients send a batch again like any other save, unless it expects something. Then it fails with the code `maybe-saved`, because its own changes could be in the way by now, and so does an earlier save of the same fields that got no reply either. It won't be saved later on, so you can look which it was. Others may have written the same values, so if you need to know, let the batch also set a card with a random name, and look for that.
+
+## Errors
+
+Errors have a `code` if your app may want to react to them. The code won't change, but the text may.
+
+| Code | |
+| --- | --- |
+| `unexpected` | A batch found another value at the error's `path`. |
+| `maybe-saved` | The reply got lost, and the client can't send the save again. |
+| `result-too-big` | Read less at a time, with a `limit` or a range. |
+| `card-too-big` | |
+| `index-not-ready` | The index is still being built, so try again later. |
+| `not-allowed` | The token doesn't cover the path. |
+| `bad-token`, `token-expired` | The clients renew tokens by themselves, but end if the server refuses one as bad. |
+| `too-many` | The client has too many watches or held fields. |
+| `closed` | You closed the client. |
+
+Any other error is a mistake in the request and has no code.
 
 ## Filters
 
@@ -182,9 +201,9 @@ Every message is JSON. The client picks an `id` and each reply carries it. The f
 - `{"id":6,"again":true}` means the watch has ended and the client should start it again with the same `id`. It happens after a folder is deleted, or when a client falls more than 10,000 cards or 16 MB behind.
 - With a `limit` up to 1,000, only the top results are sent initially and after changes. With a higher one, the first result is cut off but later changes are not. The client keeps the list short, and starts the watch again when a card drops out of a full list.
 - `expiresIn` is how many milliseconds the token has left. Send `hello` with a new token before that and watches go on. Once it has expired they end with the error `token expired`, and so does every request until the next `hello`.
-- `{"id":2,"error":"…"}` says what went wrong.
+- `{"id":2,"error":"…","code":"card-too-big"}` says what went wrong. Not every error has a code.
 - The reply to a `set` has `"card":true` if it replaced a whole card. Fields that belong to a session stayed then.
-- The reply to a `batch` lists as `released` the paths where it ended every session's hold: those of each `delete`, and of each `set` of a field. If something isn't as expected, there is an `error`, and `unexpected` is the path.
+- The reply to a `batch` lists as `released` the paths where it ended every session's hold: those of each `delete`, and of each `set` of a field. If something isn't as expected, the error has the `code` `unexpected` and the `path`.
 - `"whileConnected":true` goes with a `set`. Adding `"restore":true` puts a field back after the server lost the session, and does nothing if the session never ended. It never replaces another value: one that no session owns stays as it is, and one that another session owns gets this session as a second owner. The clients use that when they reconnect.
 - If a session connects again, saves still on their way over its old connection are refused.
 

@@ -44,7 +44,8 @@ export class Tinrat {
   }
 
   // Makes all the saves or none, each of them like { do: 'set', path, value }. expect maps paths to the values
-  // they must still have, or null for nothing. If one doesn't, nothing is saved and error.unexpected is its path.
+  // they must still have, or null for nothing. If one doesn't, nothing is saved and the error's code
+  // is 'unexpected' and its path says which.
   async batch(saves, expect) {
     saves = saves.map(save => ({ ...save })) // the caller may change theirs before the reply is in
     // A field that isn't there reads as undefined, and JSON would leave that out.
@@ -68,7 +69,7 @@ export class Tinrat {
   }
 
   close() {
-    this.#end(new Error('closed'))
+    this.#end(failure('closed', { code: 'closed' }))
   }
 
   #end(reason) {
@@ -198,7 +199,7 @@ export class Tinrat {
       return
     }
     if (message.id === 0) {
-      if (message.error) return this.#refused(new Error(message.error))
+      if (message.error) return this.#refused(failure(message.error, message))
       if (!this.#ready) this.#resume(message.user)
       // Timers can't wait longer than 2^31 ms.
       this.#renewal = setTimeout(() => this.#renew(), Math.min(Math.max(1000, message.expiresIn * 0.8), 2 ** 31 - 1))
@@ -209,11 +210,7 @@ export class Tinrat {
     const asked = this.#asked.get(message.id)
     if (!asked) return
     this.#asked.delete(message.id)
-    if (message.error) {
-      const error = new Error(message.error)
-      if (message.unexpected) error.unexpected = message.unexpected
-      return asked.reject(error)
-    }
+    if (message.error) return asked.reject(failure(message.error, message))
     this.#saved(asked, message)
     asked.resolve(message)
   }
@@ -227,7 +224,7 @@ export class Tinrat {
   #resume(user) {
     // What one user asked for must not be done in the name of another.
     if (this.#user !== undefined && this.#user !== user) {
-      this.#rejectAsked(new Error('the user changed before the reply came'))
+      this.#rejectAsked(failure('the user changed before the reply came', { code: 'maybe-saved' }))
       this.#owned.clear()
     }
     this.#user = user
@@ -257,7 +254,7 @@ export class Tinrat {
       lost.push(...saves.map(({ path }) => path))
       for (const { do: what, path } of saves) if (what === 'delete') this.#release(path)
       this.#asked.delete(id)
-      asked.reject(new Error('the connection was lost before the reply, so this may have been saved'))
+      asked.reject(failure('the connection was lost before the reply, so this may have been saved', { code: 'maybe-saved' }))
     }
   }
 
@@ -270,7 +267,7 @@ export class Tinrat {
     const { query, callback } = watch
     if (message.error) {
       this.#watches.delete(message.id)
-      return callback(undefined, new Error(message.error))
+      return callback(undefined, failure(message.error, message))
     }
     if (message.again) return this.#restart(watch)
     if ('value' in message) {
@@ -298,6 +295,9 @@ export class Tinrat {
     callback(new Map(structuredClone(watch.cards))) // the next result builds on ours
   }
 }
+
+// The code tells what went wrong, because the text may change.
+const failure = (text, { code, path }) => Object.assign(new Error(text), { code, path })
 
 const inside = (path, outer) => (path + '/').startsWith(outer + '/')
 
