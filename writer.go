@@ -79,6 +79,13 @@ func Open(dir string, schema Schema) (*DB, error) {
 		return nil, err
 	}
 	db.flush()
+	type unfinished struct {
+		folder *folder
+		index  *index
+		from   string
+	}
+	var ready []*index
+	var rest []unfinished
 	for _, f := range folders {
 		for _, x := range f.indexes {
 			if x.ready.Load() {
@@ -86,14 +93,23 @@ func Open(dir string, schema Schema) (*DB, error) {
 			}
 			// The first step runs here, so a small database opens with every index ready.
 			if from := db.build(f, x, ""); from == "" {
-				db.finish(x)
+				ready = append(ready, x)
 			} else {
-				go db.buildRest(f, x, from)
+				rest = append(rest, unfinished{f, x, from})
 			}
 		}
 	}
+	if len(ready) > 0 {
+		db.recordIndexes(ready...)
+	}
 	db.flush()
+	for _, x := range ready {
+		x.ready.Store(true)
+	}
 	go db.run()
+	for _, u := range rest {
+		go db.buildRest(u.folder, u.index, u.from)
+	}
 	return db, nil
 }
 

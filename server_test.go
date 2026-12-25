@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -287,6 +288,57 @@ func TestSlowLine(t *testing.T) {
 			t.Fatalf("after %d bytes: %v", size, err)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestPatience(t *testing.T) {
+	c := &conn{opened: time.Now()}
+	if c.waiting() {
+		t.Fatal("waiting before anything was sent")
+	}
+
+	const chunk = 100_000
+	before := time.Since(c.opened).Nanoseconds()
+	c.extendPatience(chunk)
+	if !c.waiting() {
+		t.Fatal("expected waiting after extendPatience")
+	}
+	if got, minWant := c.patience.Load(), before+chunk*int64(timePerByte); got < minWant {
+		t.Fatalf("patience = %d, want >= %d", got, minWant)
+	}
+
+	// Expired patience resets from now, not from the stale timestamp.
+	expired := time.Since(c.opened).Nanoseconds() - 1
+	c.patience.Store(expired)
+	if c.waiting() {
+		t.Fatal("still waiting after patience expired")
+	}
+	before = time.Since(c.opened).Nanoseconds()
+	c.extendPatience(chunk)
+	if got, minWant := c.patience.Load(), before+chunk*int64(timePerByte); got < minWant {
+		t.Fatalf("patience after expiry = %d, want >= %d", got, minWant)
+	}
+
+	// Concurrent extensions must not lose updates.
+	const (
+		goroutines = 16
+		perG       = 100
+		small      = 10_000
+	)
+	seed := time.Since(c.opened).Nanoseconds() + int64(time.Minute)
+	c.patience.Store(seed)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range perG {
+				c.extendPatience(small)
+			}
+		})
+	}
+	wg.Wait()
+	want := seed + goroutines*perG*small*int64(timePerByte)
+	if got := c.patience.Load(); got != want {
+		t.Fatalf("concurrent patience = %d, want %d", got, want)
 	}
 }
 

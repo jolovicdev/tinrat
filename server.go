@@ -50,7 +50,9 @@ type conn struct {
 	link    *link // nil without a session
 	watches map[int64]*watch
 
-	// patience is when a client on a slow line can be expected to have what was sent, in Unix nanoseconds.
+	// opened anchors patience to Go's monotonic clock.
+	opened time.Time
+	// patience is nanoseconds since opened when a client on a slow line can be expected to have what was sent.
 	patience atomic.Int64
 }
 
@@ -65,7 +67,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	c := &conn{server: s, out: newOutbox(), expiry: time.NewTimer(helloTime), watches: map[int64]*watch{}}
+	c := &conn{server: s, out: newOutbox(), expiry: time.NewTimer(helloTime), opened: time.Now(), watches: map[int64]*watch{}}
 	go c.send(ctx, ws)
 	go c.ping(ctx, ws)
 	// Reading a little ahead lets pongs through while a big result is on its way out.
@@ -134,6 +136,21 @@ func (c *conn) serve(asks <-chan []byte) {
 	}
 }
 
+func (c *conn) extendPatience(bytes int) {
+	now := time.Since(c.opened).Nanoseconds()
+	add := int64(bytes) * int64(timePerByte)
+	for {
+		old := c.patience.Load()
+		if c.patience.CompareAndSwap(old, max(old, now)+add) {
+			return
+		}
+	}
+}
+
+func (c *conn) waiting() bool {
+	return time.Since(c.opened).Nanoseconds() < c.patience.Load()
+}
+
 func (c *conn) send(ctx context.Context, ws *websocket.Conn) {
 	defer ws.CloseNow()
 	defer c.out.close()
@@ -147,8 +164,7 @@ func (c *conn) send(ctx context.Context, ws *websocket.Conn) {
 			if err != nil {
 				panic(err)
 			}
-			from := max(c.patience.Load(), time.Now().UnixNano())
-			c.patience.Store(from + int64(len(text))*int64(timePerByte))
+			c.extendPatience(len(text))
 			if ws.Write(ctx, websocket.MessageText, text) != nil {
 				return
 			}
@@ -166,7 +182,7 @@ func (c *conn) ping(ctx context.Context, ws *websocket.Conn) {
 			return
 		case <-time.After(pingEvery):
 		}
-		if time.Now().UnixNano() < c.patience.Load() {
+		if c.waiting() {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(ctx, 2*pingEvery)
