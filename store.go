@@ -33,13 +33,13 @@ type query struct {
 	desc  bool
 	limit int
 
-	filter Filter // as the client asked
+	filter *Filter // as the client asked, not a copy because queries are passed by value
 }
 
 type span struct{ lo, hi string }
 
 func (p place) query(f Filter) (query, error) {
-	q := query{place: p, filter: f, desc: f.Desc, limit: f.Limit}
+	q := query{place: p, filter: &f, desc: f.Desc, limit: f.Limit}
 	if f.Limit < 0 {
 		return q, errors.New("limit can't be negative")
 	}
