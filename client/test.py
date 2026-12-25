@@ -350,16 +350,27 @@ def watch_updates():
     assert w.update(dict(result=dict(a=dict(age=1))))
     assert w.update(dict(gone=["a"]))
     assert w.result == {}
+    assert w.update(dict(cards=dict(b=dict(age=2))))
+    assert w.result == dict(b=dict(age=2))
 
-    # UTF-8 length boundary checks for _encode.
-    assert tinrat._encode(value="😀" * 500_000)
-    for bad in ("ж" * 1_050_000, "x" * 2_200_000):
+    # UTF-8 length and validity boundary checks for _encode (wrapper '{"value": ""}' is 13 bytes).
+    limit = 2**21
+    emoji_fit = (limit - 13) // 4
+    assert len(tinrat._encode(value="x" * (limit - 13))) == limit
+    assert len(tinrat._encode(value="😀" * emoji_fit).encode()) <= limit
+    for bad in ("x" * (limit - 12), "ж" * 1_050_000, "😀" * (emoji_fit + 1), "😀" * (limit // 4)):
         try:
             tinrat._encode(value=bad)
         except ValueError:
             pass
         else:
             raise AssertionError("expected ValueError for oversized message")
+    try:
+        tinrat._encode(value="\ud800")
+    except UnicodeEncodeError:
+        pass
+    else:
+        raise AssertionError("expected UnicodeEncodeError for lone surrogate")
 
 
 async def dead_lines():

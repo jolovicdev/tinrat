@@ -314,7 +314,7 @@ class _Watch:
 def _encode(**message):
     text = json.dumps(message, allow_nan=False, ensure_ascii=False)
     # The server hangs up on a longer message, and then it would be sent again forever.
-    if len(text) > 2**21 or (len(text) > 2**19 and len(text.encode()) > 2**21):
+    if len(text) > 2**21 or (not text.isascii() and len(text.encode()) > 2**21):
         raise ValueError("message is over 2 MB")
     return text
 

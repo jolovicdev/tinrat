@@ -220,7 +220,7 @@ globalThis.WebSocket = class {
   close() { this.closed = true }
 }
 globalThis.setInterval = f => ({ id: ticks.push(f) })
-globalThis.clearInterval = h => cleared.push(h)
+globalThis.clearInterval = h => h?.id === undefined ? realClearInterval(h) : cleared.push(h)
 let staleClient
 try {
   staleClient = new Tinrat('ws://unused', () => 'tok')
