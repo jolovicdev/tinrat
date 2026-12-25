@@ -9,6 +9,7 @@ import (
 const (
 	maxWatches = 1000  // for one client
 	maxOutbox  = 10000 // cards one watch may have waiting
+	maxTop     = 1000  // cards in a top list, because every save waits while the writer reads one
 	maxReplies = 1000
 	maxSaves   = 100 // that one client has with the writer at a time
 	maxSaving  = 4 * maxCard
@@ -30,6 +31,7 @@ type message struct {
 }
 
 // liveKey separates limited watches by direction and limit while unlimited watches share by span.
+// A limit over maxTop counts as unlimited, and the client cuts the list.
 type liveKey struct {
 	span
 	desc  bool
@@ -37,7 +39,7 @@ type liveKey struct {
 }
 
 func (q query) liveKey() liveKey {
-	if q.limit == 0 {
+	if q.limit == 0 || q.limit > maxTop {
 		return liveKey{span: q.span}
 	}
 	return liveKey{span: q.span, desc: q.desc, limit: q.limit}
@@ -124,6 +126,7 @@ func (db *DB) watch(w *watch) error {
 		l := db.lives[w.group][lk]
 		if l == nil {
 			l = &live{query: w.query, wake: make(chan struct{}, 1)}
+			l.limit = lk.limit
 			if l.limit > 0 {
 				l.initTop(db.pebble)
 			}

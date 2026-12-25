@@ -698,6 +698,39 @@ func TestLimitedWatchSharedAndIsolated(t *testing.T) {
 	})
 }
 
+func TestLimitedWatchOverMaxTop(t *testing.T) {
+	db := openTest(t, t.TempDir(), testSchema)
+	defer db.shut(t)
+
+	oTop, oOver, oAll := newOutbox(), newOutbox(), newOutbox()
+	top := db.mustWatch(t, oTop, 1, "/users", Filter{Sort: "age", Limit: maxTop})
+	over := db.mustWatch(t, oOver, 2, "/users", Filter{Sort: "age", Desc: true, Limit: maxTop + 1})
+	all := db.mustWatch(t, oAll, 3, "/users", Filter{Sort: "age"})
+	db.onWriter(func() {
+		if top.live.inTop == nil {
+			t.Error("a limit of maxTop should have a top list")
+		}
+		if over.live != all.live || over.live.inTop != nil {
+			t.Error("a limit over maxTop should share the unlimited live query")
+		}
+	})
+	for _, o := range []*outbox{oTop, oOver, oAll} {
+		o.take()
+	}
+	db.must(t, "set", "/users/leo/age", 25)
+	oOver.next(t, `{"id":2,"rev":1,"cards":{"leo":{"age":25}}}`)
+
+	for _, w := range []*watch{top, over, all} {
+		db.unwatch(w)
+	}
+	db.sync()
+	db.onWriter(func() {
+		if len(db.lives) != 0 {
+			t.Errorf("%d live groups left after closing all watches", len(db.lives))
+		}
+	})
+}
+
 func TestLimitedWatchSecondViewerJoin(t *testing.T) {
 	db := openTest(t, t.TempDir(), testSchema)
 	defer db.shut(t)
