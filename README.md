@@ -24,6 +24,14 @@ Describe your folders in `schema.json`. Each folder lists its indexes, and each 
 TINRAT_SECRET=change-me tinrat -schema schema.json -dir data -addr :7070
 ```
 
+Or run the Docker image, which needs no Go. It keeps the database in `/data` and reads `/schema.json`:
+
+```bash
+docker run -p 7070:7070 -e TINRAT_SECRET=change-me -v ./schema.json:/schema.json:ro -v tinrat:/data ghcr.io/jolovicdev/tinrat
+```
+
+Flags go at the end. For backups, add `-v tinrat-backups:/backups` before the image's name and `-backups /backups` after it. For the admin address, add `-p 127.0.0.1:7071:7071` and `-admin :7071`. The image runs as user 65532, who must be able to write to any folder of yours that you use in place of a volume.
+
 `-v` logs every request. `-backups DIR` copies the database into a new folder there every hour and keeps the newest 24, or as many as `-keep` says. To go back to one, copy it somewhere else and start Tinrat with `-dir` on that. `-admin localhost:7071` serves `/health` and `/metrics` (in Prometheus format) on an address of their own, and takes `/revoke`, which [ends tokens early](#tokens). The first two ask the part that writes, so they fail when saves are stuck. None of them needs a token, so keep that address private.
 
 Tinrat doesn't do TLS, so put a proxy such as Caddy or nginx in front of it.
